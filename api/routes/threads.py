@@ -773,6 +773,15 @@ async def edit_language_by_thread_id(data: EditThreadLanguageSchema,
 # прошла бы на чужих фото, а отправка упала бы посреди переписки.
 REQUIRED_PHOTO_PURPOSES = {
     ScenarioKindEnum.COFFEE: (ScenarioPhotoPurposeEnum.BEFORE.value,),
+    # У «Ссылок» фото необязательно: нет фото — уйдёт текст со ссылками.
+    # Обязательны только сами social_media_links, см. ниже.
+    ScenarioKindEnum.LINK: (),
+}
+
+# Фото, которые сценарий использует, если они есть, но без которых работает.
+# Фронту нужны отдельно от обязательных: загрузку показать надо, а блокировать
+# активацию из-за них нельзя.
+OPTIONAL_PHOTO_PURPOSES = {
     ScenarioKindEnum.LINK: (ScenarioPhotoPurposeEnum.LINKS.value,),
 }
 
@@ -847,13 +856,21 @@ async def check_scenario_readiness(thread: Thread,
     """
     occupied_by = get_active_scenario(thread)
 
-    purposes = REQUIRED_PHOTO_PURPOSES[kind]
+    required_purposes = REQUIRED_PHOTO_PURPOSES[kind]
+    optional_purposes = OPTIONAL_PHOTO_PURPOSES.get(kind, ())
 
     account_photos = await get_account_scenario_data_by_id(thread.account_id,
                                                             session)
 
+    # Считаем и обязательные, и необязательные: фронт показывает этим числом,
+    # сколько фото у аккаунта вообще есть для этого сценария.
+    counted_purposes = required_purposes + optional_purposes
+
     photos_available = len([photo for photo in (account_photos or [])
-                            if photo.purpose in purposes])
+                            if photo.purpose in counted_purposes])
+
+    required_available = len([photo for photo in (account_photos or [])
+                              if photo.purpose in required_purposes])
 
     uses_social_links = kind in SCENARIO_KINDS_WITH_SOCIAL_LINKS
 
@@ -865,8 +882,10 @@ async def check_scenario_readiness(thread: Thread,
     if occupied_by:
         reasons.append(f'thread is occupied by {occupied_by} scenario')
 
-    if not photos_available:
-        reasons.append(f'account has no photos with purpose in {list(purposes)}')
+    # Проверяем только обязательные: у видов без таких фото (например
+    # «Ссылки») required_purposes пустой, и блокировать активацию нечем.
+    if required_purposes and not required_available:
+        reasons.append(f'account has no photos with purpose in {list(required_purposes)}')
 
     if uses_social_links and not social_media_links:
         reasons.append('account has no social_media_links')
@@ -895,6 +914,7 @@ async def get_scenario_kinds(admin: admin_dependency):
             'title': SCENARIO_KIND_TITLES.get(kind, kind.value),
             'has_threshold': kind in SCENARIO_KINDS_WITH_THRESHOLD,
             'photo_purposes': list(REQUIRED_PHOTO_PURPOSES.get(kind, ())),
+            'optional_photo_purposes': list(OPTIONAL_PHOTO_PURPOSES.get(kind, ())),
             'uses_social_links': kind in SCENARIO_KINDS_WITH_SOCIAL_LINKS,
         }
         for kind in ScenarioKindEnum
@@ -1064,6 +1084,10 @@ async def edit_scenario(data: EditScenarioSchema,
                 # сообщении после правки, не спрашивая.
                 link_state.postponed_count = 0
                 link_state.last_postponed_at = None
+                # home_photo_data намеренно не трогаем: холд и список уже
+                # отправленных домашних фото к порогу отношения не имеют.
+                # Сброс здесь дал бы фото сразу после правки, да ещё и
+                # разрешил бы повтор уже отправленного.
 
             thread.link_state = link_state.model_dump(mode="json")
 

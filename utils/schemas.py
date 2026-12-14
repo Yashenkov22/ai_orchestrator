@@ -188,6 +188,11 @@ class LinkStateSchema(BaseModel):
     # момента» неотличимо от зависшего сценария.
     postponed_count: int = Field(default=0, ge=0)
     last_postponed_at: datetime | None = Field(default=None)
+    # Домашние фото, отправленные в обычном общении до срабатывания сценария.
+    # Та же структура, что у кофе (preparing_data): список уже отправленных
+    # фото и время последнего, чтобы соблюсти холд. У старых состояний поля
+    # нет — подставляется пустое.
+    home_photo_data: PreparingDataSchema = Field(default_factory=PreparingDataSchema)
 
     @property
     def target_message_count(self) -> int:

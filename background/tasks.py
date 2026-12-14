@@ -34,6 +34,7 @@ from utils.base import (try_block_thread,
                         try_connect_to_main_instagram_page,
                         utc_timezones)
 from utils.scenarios import (do_current_step_coffee_scenario, do_link_scenario_step,
+                             generate_home_photo_answer,
                              normalize_social_links, route_jev_coffee_scenario, coffee_scenario)
 from utils.schemas import CoffeeLogStepSchema, CoffeeStateSchema, GeneratedAnswerSchema, LinkStateSchema
 from utils.tasks import (answer_to_comment_under_post_and_to_dm, get_coffee_state, get_link_state,
@@ -48,7 +49,7 @@ from utils.ai import (ai_translate_message, ai_translate_user_information, ask_i
                       generate_new_message_to_thread)
 from utils.enums import (CoffeeStatusEnum, CoffeeStepLogSchema, MessageStatusEnum, MessageTypeEnum,
                          LinkStatusEnum, LinkTriggerEnum, LINK_TERMINAL_STATUSES,
-                         ScenarioKindEnum)
+                         ScenarioKindEnum, ScenarioPhotoPurposeEnum)
 
 from websocket.redis_listener import publish_event, publish_scenario_state_event
 
@@ -1493,8 +1494,9 @@ async def background_link_scenario(cxt,
                 account_utc=thread.account.utc)
 
             if not generated_message_data:
-                # Фото или ссылки убрали после активации: отменяем сценарий,
-                # но не падаем посреди переписки.
+                # Ссылки убрали после активации: отправлять нечего, отменяем
+                # сценарий, но не падаем посреди переписки. Отсутствие фото
+                # сюда больше не приводит — без него уйдёт текст со ссылками.
                 print(f' -> link scenario: отправлять нечего, отменяем сценарий в thread {thread_id}')
 
                 link_state.status = LinkStatusEnum.CANCELLED
@@ -1515,12 +1517,23 @@ async def background_link_scenario(cxt,
         else:
             print(' -> link scenario: порог не достигнут, обычное поведение')
 
-            generated_text = await generate_new_message_to_thread(account_info=thread.account.information,
-                                                                   thread=thread,
-                                                                   thread_context=thread.context,
-                                                                   new_messages=raw_messages_log,
-                                                                   account_utc=thread.account.utc)
-            generated_message_data = GeneratedAnswerSchema(text=generated_text)
+            # Домашние фото под «Ссылками» работают так же, как под кофе:
+            # кофе-сценарий в этом чате не запускается (активен только один),
+            # поэтому выбор фото делает эта задача. Приоритет у сценарного
+            # фото — сюда заходим, только когда сценарий не сработал, так что
+            # два фото подряд уйти не могут.
+            account_photos = await get_account_scenario_data_by_id(thread.account_id,
+                                                                   _session)
+            home_photos = [photo for photo in account_photos
+                           if photo.purpose == ScenarioPhotoPurposeEnum.HOME_PHOTO]
+
+            generated_message_data = await generate_home_photo_answer(
+                thread=thread,
+                account=thread.account,
+                home_photos=home_photos,
+                last_messages=raw_messages_log,
+                photo_data=link_state.home_photo_data,
+                account_utc=thread.account.utc)
 
         generated_text = generated_message_data.text
         attachment = generated_message_data.attachment
@@ -1554,6 +1567,20 @@ async def background_link_scenario(cxt,
             attachment.update({'message_id': sent_message_id})
 
             _session.add(Attachment(**attachment))
+
+        # Отправленное домашнее фото запоминается до разбора триггеров: его
+        # могли отправить и в отложенной ветке, а холд с историей нужен в
+        # любом случае. Ветки ниже перезапишут дамп уже с этими полями.
+        if generated_message_data.home_photo_id:
+            link_state.home_photo_data.photo_list.append(
+                generated_message_data.home_photo_id)
+            link_state.home_photo_data.last_send_time = datetime.now(tz=timezone.utc)
+
+            print(f' -> link scenario: отправляю домашнее фото '
+                  f'{generated_message_data.home_photo_id}')
+
+            thread.link_state = link_state.model_dump(mode="json")
+            state_payload = thread.link_state
 
         if fired_trigger:
             link_state.status = LinkStatusEnum.COMPLETED

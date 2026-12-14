@@ -9,13 +9,15 @@ from utils.ai import (ask_is_photo_requested, generate_caption_to_coffee_scenari
                      generate_new_message_to_thread, generate_new_message_to_thread_coffee_scenario,
                      like_jev_ai_request, select_photo_for_thread)
 from utils.enums import CoffeeStepTypeSchema, ScenarioPhotoPurposeEnum
-from utils.schemas import CoffeeStateSchema, GeneratedAnswerSchema, LinkStateSchema
+from utils.schemas import (CoffeeStateSchema, GeneratedAnswerSchema,
+                           LinkStateSchema, PreparingDataSchema)
 
 # from typesafe_sdk import AsyncTypeSafeClient, Choice, Noul
 
 from utils.base import get_raw_messages_log_and_new_last_message_id
 
-from config import GENERATE_PHOTO_CAPTION, TYPESAFE_API_KEY
+from config import (GENERATE_PHOTO_CAPTION, HOME_PHOTO_COOLDOWN_HOURS,
+                    TYPESAFE_API_KEY)
 
 
 # coffee_scenario = {
@@ -554,6 +556,71 @@ async def route_jev_coffee_scenario(thread: Thread,
             #         }
 
 
+async def generate_home_photo_answer(thread: Thread,
+                                    account: Account,
+                                    home_photos: list[CoffeeScenarioPhoto],
+                                    last_messages: str | None,
+                                    photo_data: PreparingDataSchema,
+                                    account_utc: str | None = None) -> GeneratedAnswerSchema:
+    """Обычный ответ, при случае — с домашним фото.
+
+    Повторяет логику шага PREPARING кофе-сценария: холд между фото, пропуск
+    уже отправленных в этот чат, подпись от модели. Нужна для обычного общения
+    внутри link-сценария, где кофе не работает, а домашние фото нужны.
+
+    Если фото сейчас неуместно или их нет — возвращает обычный текстовый
+    ответ, то есть ровно прежнее поведение.
+    """
+    home_photo_id = None
+
+    if home_photos:
+        time_delta = datetime.now(tz=timezone.utc) - timedelta(
+            hours=HOME_PHOTO_COOLDOWN_HOURS)
+        last_send_time = photo_data.last_send_time
+
+        if last_send_time and last_send_time >= time_delta:
+            print(f' -> домашнее фото на холде до'
+                  f' {last_send_time + timedelta(hours=HOME_PHOTO_COOLDOWN_HOURS)}')
+        else:
+            home_photo_id = await select_photo_for_thread(
+                account_info=account.information,
+                thread=thread,
+                new_messages=last_messages,
+                photos=home_photos,
+                sent_photo_ids=photo_data.photo_list or list(),
+                account_utc=account_utc,
+            )
+    else:
+        print(' -> у аккаунта нет домашних фото, отвечаю текстом')
+
+    if home_photo_id:
+        photo = [photo for photo in home_photos if photo.id == home_photo_id][0]
+        attachment = {
+            'media_type': 'photo',
+            'media_url': photo.media_url,
+            'purpose': photo.purpose,
+        }
+        message_text = await generate_caption_to_coffee_scenario_photo(
+            account.information,
+            thread,
+            last_messages,
+            photo.purpose,
+            photo.description,
+            account_utc=account_utc)
+    else:
+        attachment = None
+        message_text = await generate_new_message_to_thread(
+            account_info=account.information,
+            thread=thread,
+            thread_context=thread.context,
+            new_messages=last_messages,
+            account_utc=account_utc)
+
+    return GeneratedAnswerSchema(text=message_text,
+                                 attachment=attachment,
+                                 home_photo_id=home_photo_id)
+
+
 async def do_current_step_coffee_scenario(jev_data: dict,
                                           thread: Thread,
                                           account: Account,
@@ -581,7 +648,8 @@ async def do_current_step_coffee_scenario(jev_data: dict,
         last_send_time = preparing_data.last_send_time
         used_photo_id_list = preparing_data.photo_list or list()
 
-        time_delta = datetime.now(tz=timezone.utc) - timedelta(hours=2)
+        time_delta = datetime.now(tz=timezone.utc) - timedelta(
+            hours=HOME_PHOTO_COOLDOWN_HOURS)
 
         if last_send_time and last_send_time >= time_delta:
             print(f' -> actual time {datetime.now(tz=timezone.utc)} | last time send {last_send_time}')
@@ -720,39 +788,48 @@ async def do_link_scenario_step(thread: Thread,
                                 scenario_photos: list[CoffeeScenarioPhoto] | None,
                                 last_messages: str,
                                 account_utc: str | None = None) -> GeneratedAnswerSchema | None:
-    """Готовит сообщение со фото и ссылками. None — отправлять нечего.
+    """Готовит сообщение со ссылками. None — отправлять нечего.
+
+    Фото необязательно: есть фото с purpose='links' — уйдёт вместе с ним,
+    нет — уйдёт один текст со ссылками. Обязательны только сами ссылки,
+    ради них сценарий и существует.
 
     Ссылки дописывает код, а не модель: модель ссылку переврёт. В промпте
     ей прямо запрещено писать адреса (см. ask-ветку 'links' в utils.ai).
     """
-    photo = pick_link_scenario_photo(scenario_photos)
-
-    if not photo:
-        print(f' -> link scenario: у аккаунта {account.id} нет фото с purpose=links')
-        return None
-
     links_block = format_social_links(account.social_media_links)
 
     if not links_block:
         print(f' -> link scenario: у аккаунта {account.id} не заполнены social_media_links')
         return None
 
+    photo = pick_link_scenario_photo(scenario_photos)
+
+    if not photo:
+        print(f' -> link scenario: у аккаунта {account.id} нет фото с purpose=links,'
+              f' отправляю только ссылки')
+
     caption = await generate_caption_to_coffee_scenario_photo(
         account_info=account.information,
         thread=thread,
         new_messages=last_messages,
-        purpose=ScenarioPhotoPurposeEnum.LINKS.value,
-        photo_description=photo.description,
+        # Без фото нужен другой промпт: иначе модель подведёт к картинке,
+        # которой в сообщении не будет.
+        purpose=(ScenarioPhotoPurposeEnum.LINKS.value if photo else 'links_text'),
+        photo_description=photo.description if photo else None,
         account_utc=account_utc,
     )
 
     message_text = f'{(caption or "").strip()}\n\n{links_block}'.strip()
 
-    attachment = {
-        'media_type': 'photo',
-        'media_url': photo.media_url,
-        'purpose': photo.purpose,
-    }
+    attachment = None
+
+    if photo:
+        attachment = {
+            'media_type': 'photo',
+            'media_url': photo.media_url,
+            'purpose': photo.purpose,
+        }
 
     return GeneratedAnswerSchema(text=message_text,
                                   attachment=attachment)

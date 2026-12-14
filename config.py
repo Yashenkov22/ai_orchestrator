@@ -108,6 +108,11 @@ LINK_MESSAGES_UNTIL_ACTION_LIMIT = int(os.environ.get('LINK_MESSAGES_UNTIL_ACTIO
 # откладывает сценарий бесконечно. На последнем шаге отправляем не спрашивая —
 # порог это инструкция оператора, а проверка момента лишь уточняет её.
 LINK_MAX_POSTPONES = int(os.environ.get('LINK_MAX_POSTPONES', 3))
+
+# Холд между домашними фото в одном чате. Один и тот же для кофе-сценария и
+# для обычного общения внутри link-сценария: иначе под «Ссылками» фото
+# полетели бы чаще, чем под кофе, и поведение персонажа разъехалось бы.
+HOME_PHOTO_COOLDOWN_HOURS = int(os.environ.get('HOME_PHOTO_COOLDOWN_HOURS', 2))
 # Предел длины Account.social_media_links: защита от случайной простыни в директе.
 SOCIAL_LINKS_LIMIT = int(os.environ.get('SOCIAL_LINKS_LIMIT', 20))
 
