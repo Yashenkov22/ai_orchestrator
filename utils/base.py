@@ -518,24 +518,52 @@ async def try_translate_text(text: str):
 
 
 
+# Куда Instagram заливает байты вложения. Сам факт ответа 200 на такой URL —
+# единственный надёжный признак, что медиа доехало: превью в композере
+# рисуется из локального файла и появляется задолго до конца загрузки.
+MEDIA_UPLOAD_URL_MARKERS = (
+    # Фактический адрес из логов 14 декабря:
+    # https://rupload.instagram.com/messenger_image/<uuid>?...
+    'rupload.instagram.com',
+    'messenger_image',
+    'messenger_video',
+    # Старые адреса мобильного API — на случай, если веб вернётся к ним.
+    'rupload_igphoto',
+    'rupload_igvideo',
+)
+
+
+def is_media_upload_response(response) -> bool:
+    """Ответ на заливку байтов вложения."""
+    return any(marker in response.url for marker in MEDIA_UPLOAD_URL_MARKERS)
+
+
+def decode_efg(url: str) -> str | None:
+    """Расшифровывает параметр efg у ссылок fbcdn.
+
+    Instagram кладёт туда base64 с пометкой, что это за картинка: по ней и
+    отличают медиа директа от аватарок и прочей обвязки страницы.
+    """
+    qs = parse_qs(urlparse(url).query)
+    efg = qs.get('efg', [None])[0]
+
+    if not efg:
+        return None
+
+    try:
+        return base64.b64decode(efg + '=' * (-len(efg) % 4)).decode('utf-8')
+    except Exception:
+        return None
+
+
 def is_video_thumbnail_response(response) -> bool:
-    req = response.request
-    if req.resource_type != 'image':
+    if response.request.resource_type != 'image':
         return False
+
     if 'fbcdn.net' not in response.url:
         return False
 
-    qs = parse_qs(urlparse(response.url).query)
-    efg = qs.get('efg', [None])[0]
-    if not efg:
-        return False
-
-    try:
-        decoded = base64.b64decode(efg + '=' * (-len(efg) % 4)).decode('utf-8')
-    except Exception:
-        return False
-
-    return 'igd_messenger_video_thumbnail' in decoded
+    return 'igd_messenger_video_thumbnail' in (decode_efg(response.url) or '')
 
 
 def _to_local(dt: datetime, tz: ZoneInfo) -> datetime:

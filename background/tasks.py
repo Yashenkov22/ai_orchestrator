@@ -16,9 +16,10 @@ from sqlalchemy import select, and_, text, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import contains_eager, joinedload
 
-from config import ADMIN_URL, GENERATE_PHOTO_CAPTION
+from config import ADMIN_URL, GENERATE_PHOTO_CAPTION, LINK_MAX_POSTPONES
 from db.base import Account, Attachment, Thread, Message
-from db.queries import (execute_and_catch_db_error, get_N_last_messages, get_account_scenario_data_by_id, get_all_message_count, get_comment_notification_by_id,
+from db.queries import (count_text_messages_by_thread_id,
+                        execute_and_catch_db_error, get_N_last_messages, get_account_scenario_data_by_id, get_all_message_count, get_comment_notification_by_id,
                         get_message_by_id,
                         get_account_by_id, get_message_slice,
                         get_messages_only_by_id, get_new_thread_messages,
@@ -32,16 +33,24 @@ from utils.base import (try_block_thread,
                         try_stop_profile,
                         try_connect_to_main_instagram_page,
                         utc_timezones)
-from utils.scenarios import do_current_step_coffee_scenario, route_jev_coffee_scenario, coffee_scenario
-from utils.schemas import CoffeeLogStepSchema, CoffeeStateSchema, GeneratedAnswerSchema
-from utils.tasks import (answer_to_comment_under_post_and_to_dm, get_coffee_state, get_raw_messages_log_and_new_last_message_id, need_run_coffee_scenario, parse_comment_notifications_playwright, parse_thread_playwright,
+from utils.scenarios import (do_current_step_coffee_scenario, do_link_scenario_step,
+                             normalize_social_links, route_jev_coffee_scenario, coffee_scenario)
+from utils.schemas import CoffeeLogStepSchema, CoffeeStateSchema, GeneratedAnswerSchema, LinkStateSchema
+from utils.tasks import (answer_to_comment_under_post_and_to_dm, get_coffee_state, get_link_state,
+                         get_raw_messages_log_and_new_last_message_id, link_scenario_is_ready,
+                         need_run_coffee_scenario, parse_comment_notifications_playwright, parse_thread_playwright,
                          playwright_send_message,
                          test_playwright,
                          try_update_thread_memory)
-from utils.ai import ai_translate_message, ai_translate_user_information, generate_caption_to_coffee_scenario_photo, generate_how_are_you_message_to_thread, generate_new_message_to_thread
-from utils.enums import CoffeeStatusEnum, CoffeeStepLogSchema, MessageStatusEnum, MessageTypeEnum
+from utils.ai import (ai_translate_message, ai_translate_user_information, ask_is_photo_requested,
+                      ask_is_reply_expected,
+                      generate_caption_to_coffee_scenario_photo, generate_how_are_you_message_to_thread,
+                      generate_new_message_to_thread)
+from utils.enums import (CoffeeStatusEnum, CoffeeStepLogSchema, MessageStatusEnum, MessageTypeEnum,
+                         LinkStatusEnum, LinkTriggerEnum, LINK_TERMINAL_STATUSES,
+                         ScenarioKindEnum)
 
-from websocket.redis_listener import publish_event
+from websocket.redis_listener import publish_event, publish_scenario_state_event
 
 from .base import (acquire_task_lock,
                    get_redis_pool,
@@ -933,14 +942,10 @@ async def background_ai_generation(cxt,
             coffee_state.is_scenario_step = True
             thread.coffee_state = coffee_state.model_dump(mode="json")
 
-            payload = {
-                'thread_id': thread_id,
-            }
-            payload['coffee_state'] = thread.coffee_state
-
-            await publish_event(redis_pool,
-                    type='thread coffee state changed',
-                    payload=payload,
+            await publish_scenario_state_event(redis_pool,
+                    thread_id=thread_id,
+                    kind=ScenarioKindEnum.COFFEE,
+                    state=thread.coffee_state,
                     account_id=thread.account_id)
 
         await execute_and_catch_db_error(_session.commit(),
@@ -1097,14 +1102,10 @@ async def background_coffee_scenario(cxt,
                 thread.coffee_state = coffee_state.model_dump(mode="json")
 
                 # ws event for coffee_state
-                payload = {
-                    'thread_id': thread_id,
-                }
-                payload['coffee_state'] = thread.coffee_state
-
-                await publish_event(redis_pool,
-                        type='thread coffee state changed',
-                        payload=payload,
+                await publish_scenario_state_event(redis_pool,
+                        thread_id=thread_id,
+                        kind=ScenarioKindEnum.COFFEE,
+                        state=thread.coffee_state,
                         account_id=thread.account_id)
 
                 await execute_and_catch_db_error(_session.commit(),
@@ -1288,14 +1289,10 @@ async def background_coffee_scenario(cxt,
                                             _session,
                                             with_rollback=True)
 
-        payload = {
-            'thread_id': thread_id,
-        }
-        payload['coffee_state'] = thread.coffee_state
-
-        await publish_event(redis_pool,
-                type='thread coffee state changed',
-                payload=payload,
+        await publish_scenario_state_event(redis_pool,
+                thread_id=thread_id,
+                kind=ScenarioKindEnum.COFFEE,
+                state=thread.coffee_state,
                 account_id=thread.account_id)
 
     job = await redis_pool.enqueue_job(
@@ -1388,3 +1385,233 @@ async def try_answer_by_comment(cxt,
                                                          _session=_session)
     except Exception as ex:
         print(ex)
+
+async def background_link_scenario(cxt,
+                                   thread_id: int):
+    """Link-сценарий: один раз за чат отправить фото со ссылками на соцсети.
+
+    Срабатывает либо по порогу текстовых сообщений, либо по ранней просьбе
+    собеседника. Пока сценарий не сработал, задача отвечает за обычную
+    генерацию ответа: try_add_messages её глушит, иначе при срабатывании
+    собеседник получил бы два сообщения подряд — обычный ответ и фото.
+    """
+    print(' -> running link scenario bg...')
+    sessionmaker = cxt['sessionmaker']
+    redis_pool = cxt['redis_pool']
+
+    fired_trigger = None
+    postponed = False
+    attachment = None
+    message_payload = None
+    state_payload = None
+    account_id = None
+    sent_message_id = None
+
+    async with sessionmaker() as _session:
+        _session: AsyncSession
+        thread = await get_thread_by_id(thread_id,
+                                        _session)
+
+        if not thread:
+            print(f' -> link scenario: thread {thread_id} не найден')
+            return
+
+        account_id = thread.account_id
+
+        link_state = get_link_state(thread)
+
+        if not link_state:
+            print(f' -> link scenario: нет состояния у thread {thread_id}')
+            return
+
+        if link_state.status in LINK_TERMINAL_STATUSES:
+            print(f' -> link scenario: статус {link_state.status}, ничего не делаем')
+            return
+
+        if thread.is_blocked or thread.proccess_block:
+            print(f' -> link scenario: thread {thread_id} заблокирован, пропускаем')
+            return
+
+        messages_for_raw_log = await get_N_last_messages(message_count=50,
+                                                         thread_id=thread.id,
+                                                         session=_session)
+        raw_messages_log, _, _ = await get_raw_messages_log_and_new_last_message_id(
+            messages_for_raw_log,
+            tz=thread.account.utc or 'UTC')
+
+        # Порог проверяется только у активного сценария. На паузе задача просто
+        # отвечает как обычно: обычная генерация уже заглушена в диспатчере,
+        # и без этой ветки чат бы замолчал до снятия паузы.
+        if link_state.status == LinkStatusEnum.ACTIVE:
+            current_message_count = await count_text_messages_by_thread_id(thread.id,
+                                                                           _session)
+
+            print(f' -> link scenario: текстовых сообщений {current_message_count}, '
+                  f'цель {link_state.target_message_count} '
+                  f'(старт {link_state.start_message_count} + {link_state.messages_until_action})')
+
+            if link_scenario_is_ready(link_state, current_message_count):
+                # Порог достигнут. Отправляем не всегда: он мог совпасть с
+                # «привет» или «как дела?», и фото со ссылками в ответ на них
+                # читается как автоответчик.
+                if link_state.postponed_count >= LINK_MAX_POSTPONES:
+                    # Потолок: дальше не спрашиваем, иначе собеседник с
+                    # вопросом в каждом сообщении откладывает сценарий навсегда.
+                    print(f' -> link scenario: откладывали {link_state.postponed_count} раз, '
+                          f'потолок {LINK_MAX_POSTPONES} — отправляем не спрашивая')
+                    fired_trigger = LinkTriggerEnum.MESSAGE_COUNT
+
+                elif not await ask_is_reply_expected(raw_messages_log):
+                    fired_trigger = LinkTriggerEnum.MESSAGE_COUNT
+
+                elif await ask_is_photo_requested(raw_messages_log):
+                    # Собеседник сам попросил фото или ссылки: просьба весомее
+                    # нашей вежливости, даже если в том же сообщении поздоровался.
+                    print(' -> link scenario: момент неудачный, но просьба есть — отправляем')
+                    fired_trigger = LinkTriggerEnum.USER_REQUEST
+
+                else:
+                    # Откладываем: ниже отработает обычная генерация, а в
+                    # state уйдёт счётчик, чтобы оператор видел «ждём момента»,
+                    # а не нулевой остаток без движения.
+                    postponed = True
+
+            elif await ask_is_photo_requested(raw_messages_log):
+                fired_trigger = LinkTriggerEnum.USER_REQUEST
+
+        if fired_trigger:
+            print(f' -> link scenario сработал по триггеру {fired_trigger}')
+
+            scenario_photos = await get_account_scenario_data_by_id(thread.account_id,
+                                                                     _session)
+
+            generated_message_data = await do_link_scenario_step(
+                thread=thread,
+                account=thread.account,
+                scenario_photos=scenario_photos,
+                last_messages=raw_messages_log,
+                account_utc=thread.account.utc)
+
+            if not generated_message_data:
+                # Фото или ссылки убрали после активации: отменяем сценарий,
+                # но не падаем посреди переписки.
+                print(f' -> link scenario: отправлять нечего, отменяем сценарий в thread {thread_id}')
+
+                link_state.status = LinkStatusEnum.CANCELLED
+                link_state.completed_at = datetime.now(tz=timezone.utc)
+                thread.link_state = link_state.model_dump(mode="json")
+                state_payload = thread.link_state
+
+                await execute_and_catch_db_error(_session.commit(),
+                                                 _session,
+                                                 with_rollback=True)
+
+                await publish_scenario_state_event(redis_pool,
+                                                   thread_id=thread_id,
+                                                   kind=ScenarioKindEnum.LINK,
+                                                   state=state_payload,
+                                                   account_id=account_id)
+                return
+        else:
+            print(' -> link scenario: порог не достигнут, обычное поведение')
+
+            generated_text = await generate_new_message_to_thread(account_info=thread.account.information,
+                                                                   thread=thread,
+                                                                   thread_context=thread.context,
+                                                                   new_messages=raw_messages_log,
+                                                                   account_utc=thread.account.utc)
+            generated_message_data = GeneratedAnswerSchema(text=generated_text)
+
+        generated_text = generated_message_data.text
+        attachment = generated_message_data.attachment
+
+        message_type = MessageTypeEnum.TEXT
+
+        if attachment:
+            message_type = attachment.get('media_type')
+
+        insert_data = {
+            'sender': 'assistant',
+            'created_at': datetime.now(tz=timezone.utc),
+            'updated_at': datetime.now(tz=timezone.utc),
+            'thread_id': thread.id,
+            'text': generated_text,
+            'type': message_type,
+            'status': MessageStatusEnum.PENDING,
+        }
+
+        new_generated_message = Message(**insert_data)
+
+        _session.add(new_generated_message)
+
+        await execute_and_catch_db_error(_session.flush(),
+                                         _session)
+
+        sent_message_id = new_generated_message.id
+
+        if attachment:
+            attachment.pop('purpose', None)
+            attachment.update({'message_id': sent_message_id})
+
+            _session.add(Attachment(**attachment))
+
+        if fired_trigger:
+            link_state.status = LinkStatusEnum.COMPLETED
+            link_state.trigger = fired_trigger
+            link_state.sent_links = normalize_social_links(thread.account.social_media_links)
+            link_state.sent_message_id = sent_message_id
+            link_state.completed_at = datetime.now(tz=timezone.utc)
+
+            thread.link_state = link_state.model_dump(mode="json")
+            state_payload = thread.link_state
+
+        elif postponed:
+            # Статус остаётся active: сценарий не отменён, а ждёт следующего
+            # сообщения. Порог уже достигнут и сам по себе не изменится, так
+            # что повторная проверка случится на ближайшем сообщении.
+            link_state.postponed_count += 1
+            link_state.last_postponed_at = datetime.now(tz=timezone.utc)
+
+            print(f' -> link scenario: отложили отправку, '
+                  f'{link_state.postponed_count} из {LINK_MAX_POSTPONES}')
+
+            thread.link_state = link_state.model_dump(mode="json")
+            state_payload = thread.link_state
+
+        message_payload = {
+            'id': str(sent_message_id),
+            'role': new_generated_message.sender,
+            'content': new_generated_message.text,
+            'translated_content': new_generated_message.translated_text or '',
+            'ts': new_generated_message.created_at.strftime("%Y-%d-%m %H:%M") if new_generated_message.created_at else "",
+            "modStatus": new_generated_message.status,
+            'attachment': attachment,
+        }
+
+        await execute_and_catch_db_error(_session.commit(),
+                                         _session,
+                                         with_rollback=True)
+
+    if message_payload:
+        await publish_event(redis_pool,
+                            type='message created',
+                            payload={'thread_id': thread_id,
+                                     'message': message_payload},
+                            account_id=account_id)
+
+    if state_payload:
+        await publish_scenario_state_event(redis_pool,
+                                           thread_id=thread_id,
+                                           kind=ScenarioKindEnum.LINK,
+                                           state=state_payload,
+                                           account_id=account_id)
+
+    if sent_message_id:
+        job = await redis_pool.enqueue_job(
+            'send_message_to_thread',
+            account_id,
+            sent_message_id,
+            _queue_name='arq:messages',
+        )
+
+        print(f' -> link scenario: авто-отправка поставлена - {job.job_id if job else None}')

@@ -153,3 +153,36 @@ class CoffeeStepTypeSchema(str, Enum):
     MODERATING = 'moderating'
     PREPARING = 'preparing'
     
+
+class ScenarioKindEnum(str, Enum):
+    """Виды сценариев уровня чата. В чате активен не более одного."""
+    COFFEE = 'coffee'
+    LINK = 'link'
+
+
+class LinkStatusEnum(str, Enum):
+    ACTIVE = 'active'
+    PAUSE = 'in pause'
+    COMPLETED = 'completed'
+    CANCELLED = 'cancelled'
+
+
+class LinkTriggerEnum(str, Enum):
+    """Чем завершился link-сценарий."""
+    MESSAGE_COUNT = 'message_count'
+    USER_REQUEST = 'user_request'
+
+
+class ScenarioPhotoPurposeEnum(str, Enum):
+    """Назначение фото в coffee_scenario_photos. Таблица общая для сценариев."""
+    HOME_PHOTO = 'home_photo'
+    BEFORE = 'before'
+    AFTER = 'after'
+    LINKS = 'links'
+
+
+# Терминальные статусы: такой сценарий чат больше не занимает.
+COFFEE_TERMINAL_STATUSES = (CoffeeStatusEnum.COMPLETED,
+                            CoffeeStatusEnum.CANCELLED)
+LINK_TERMINAL_STATUSES = (LinkStatusEnum.COMPLETED,
+                          LinkStatusEnum.CANCELLED)

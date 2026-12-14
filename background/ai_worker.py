@@ -1,6 +1,7 @@
 from .tasks import (background_ai_generation,
                     background_coffee_scenario,
-                    background_how_are_you_generation)
+                    background_how_are_you_generation,
+                    background_link_scenario)
 from background.base import (redis_settings,
                              _redis_pool,
                              get_redis_background_pool)
@@ -41,6 +42,7 @@ class WorkerSettings:
         background_ai_generation,
         background_coffee_scenario,
         background_how_are_you_generation,
+        background_link_scenario,
         ]
     on_startup = startup
     on_shutdown = shutdown

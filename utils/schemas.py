@@ -10,7 +10,12 @@ from fastapi import HTTPException
 
 from pydantic.alias_generators import to_camel
 
-from utils.enums import CoffeeStatusEnum, MessageStatusEnum, MessageTypeEnum, ThreadColorEnum, AIModelEnum, LanguageEnum, ScenarioEvaluationType, CoffeeStepLogSchema
+from utils.enums import (CoffeeStatusEnum, MessageStatusEnum, MessageTypeEnum, ThreadColorEnum,
+                         AIModelEnum, LanguageEnum, ScenarioEvaluationType, CoffeeStepLogSchema,
+                         LinkStatusEnum, LinkTriggerEnum, ScenarioKindEnum,
+                         ScenarioPhotoPurposeEnum)
+
+from config import LINK_MESSAGES_UNTIL_ACTION_LIMIT, SOCIAL_LINKS_LIMIT
 
 
 
@@ -163,6 +168,116 @@ class CoffeeStateSchema(BaseModel):
     logs: dict[str, CoffeeLogStepSchema] # key - step_1/2/3/4 or preparing_data
 
 
+class LinkStateSchema(BaseModel):
+    """Состояние link-сценария (Thread.link_state).
+
+    Абсолютный порог не хранится — он производный, см. target_message_count.
+    start_message_count при правке messages_until_action не пересчитывается:
+    поле остаётся снимком момента активации.
+    """
+    status: LinkStatusEnum = Field(default=LinkStatusEnum.ACTIVE)
+    start_message_count: int = Field(ge=0)
+    messages_until_action: int = Field(ge=1, le=LINK_MESSAGES_UNTIL_ACTION_LIMIT)
+    trigger: LinkTriggerEnum | None = Field(default=None)
+    sent_links: list[str] | None = Field(default=None)
+    sent_message_id: int | None = Field(default=None)
+    completed_at: datetime | None = Field(default=None)
+    # Сколько раз отправку уже отложили из-за неподходящего момента. Нужен и
+    # как потолок (LINK_MAX_POSTPONES), и как признак для оператора: при
+    # достигнутом пороге messages_left равен нулю, и без счётчика «ждём
+    # момента» неотличимо от зависшего сценария.
+    postponed_count: int = Field(default=0, ge=0)
+    last_postponed_at: datetime | None = Field(default=None)
+
+    @property
+    def target_message_count(self) -> int:
+        """Сколько текстовых сообщений должно быть в чате для срабатывания."""
+        return self.start_message_count + self.messages_until_action
+
+
+class ActivateScenarioSchema(BaseModel):
+    """Тело POST /scenario/activate."""
+    thread_id: int
+    kind: ScenarioKindEnum
+    # обязательно для kind=link: число, подтверждённое оператором в окне настроек.
+    # Неявного дефолта на записи нет — иначе оператор увидит одно, а в state ляжет другое.
+    messages_until_action: int | None = Field(default=None,
+                                              ge=1,
+                                              le=LINK_MESSAGES_UNTIL_ACTION_LIMIT)
+
+    @model_validator(mode='after')
+    def check_link_payload(self):
+        if self.kind == ScenarioKindEnum.LINK and self.messages_until_action is None:
+            raise HTTPException(status_code=400,
+                                detail='messages_until_action is required for link scenario')
+        return self
+
+
+class EditScenarioSchema(BaseModel):
+    """Тело POST /scenario/edit."""
+    thread_id: int
+    kind: ScenarioKindEnum
+    marker: Literal['activate', 'pause', 'delete', 'complete', 'edit']
+    messages_until_action: int | None = Field(default=None,
+                                              ge=1,
+                                              le=LINK_MESSAGES_UNTIL_ACTION_LIMIT)
+
+    @model_validator(mode='after')
+    def check_edit_payload(self):
+        if self.marker == 'edit':
+            if self.kind != ScenarioKindEnum.LINK:
+                raise HTTPException(status_code=400,
+                                    detail='marker "edit" is supported for link scenario only')
+            if self.messages_until_action is None:
+                raise HTTPException(status_code=400,
+                                    detail='messages_until_action is required for marker "edit"')
+        return self
+
+
+class DetailSocialMediaLinksSchema(BaseModel):
+    """Ответ ручек чтения и правки Account.social_media_links.
+
+    Одна схема на GET и PATCH: фронт разбирает оба ответа одним кодом.
+    """
+    account_id: int
+    social_media_links: list[str] = Field(default_factory=list)
+
+
+class EditSocialMediaLinksSchema(BaseModel):
+    """Тело ручки правки Account.social_media_links.
+
+    Список ссылок без названий соцсетей: порядок элементов — это порядок строк
+    в сообщении, и ARRAY его сохраняет (JSONB бы отсортировал ключи).
+    Валидатор заодно нормализует список: обрезает пробелы, выкидывает пустые
+    строки и повторы — одна и та же ссылка дважды в директе выглядит ошибкой.
+    """
+    account_id: int
+    social_media_links: list[str] = Field(default_factory=list,
+                                          max_length=SOCIAL_LINKS_LIMIT)
+
+    @model_validator(mode='after')
+    def check_urls(self):
+        links = []
+
+        for link in self.social_media_links:
+            link = link.strip()
+
+            if not link:
+                continue
+
+            # URL проверяем хотя бы по схеме: значение уезжает живому человеку в директ.
+            if not link.startswith(('http://', 'https://')):
+                raise HTTPException(status_code=400,
+                                    detail=f'Wrong url "{link}": expected http(s) link')
+
+            if link not in links:
+                links.append(link)
+
+        self.social_media_links = links
+
+        return self
+
+
 class DetailMessageSchema(BaseMessageSchema):
     id: int
     chat_id: int
@@ -246,7 +361,10 @@ class PatchPhotoAccountSchema(BaseModel):
 
 class CreateCoffeeScenarioPhotoSchema(PatchPhotoAccountSchema):
     media_url: str
-    purpose: Literal['before', 'after']
+    # 'links' — фото для link-сценария: таблица фото общая для сценариев
+    purpose: Literal['before', 'after', 'links']
+    name: str | None = Field(default=None)
+    description: str | None = Field(default=None)
 
 class CreateCoffeeHomePhotoSchema(PatchPhotoAccountSchema):
     # media_url: str
@@ -370,6 +488,11 @@ class DetailThreadSchema(BaseModel):
     messages: list[MessageSchema]
     oldest_message_id: int | None
     coffee_state: CoffeeStateSchema | None
+    # Намеренно dict, а не LinkStateSchema: ручки отдают состояние вместе с
+    # вычисляемыми полями (target_message_count — @property, а
+    # current_message_count и messages_left добавляет link_state_for_api),
+    # и типизированная модель вырезала бы их из ответа.
+    link_state: dict | None = Field(default=None)
 
 
 class UpdateProfileDataSchema(BaseModel):
@@ -457,9 +580,15 @@ class CoffeeScenarioPhotoSchema(BaseModel):
 
 
 class DetailCofeeScenarioPhotoSchema(BaseModel):
+    """Фото сценария в ответе списка.
+
+    purpose — перечисление, а не Literal из трёх значений: это модель ответа,
+    и фото с purpose='links' не прошло бы сериализацию (500 вместо данных),
+    даже когда сама ручка такой marker принимает.
+    """
     id: int
     media_url: str
-    purpose: Literal['before', 'after', 'home_photo']
+    purpose: ScenarioPhotoPurposeEnum
     name: str | None = Field(default=None)
     description: str | None = Field(default=None)
 
@@ -467,6 +596,10 @@ class DetailCofeeScenarioPhotoSchema(BaseModel):
 
 class ListThreadElementSchema(ThreadSchema):
     coffee_state: CoffeeStateSchema | None
+    # dict по той же причине, что и в DetailThreadSchema. В списке
+    # current_message_count/messages_left не считаются (лишний запрос на
+    # каждый тред) — приходит только состояние и target_message_count.
+    link_state: dict | None = Field(default=None)
 
 
 class GeneratedAnswerSchema(BaseModel):

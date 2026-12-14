@@ -91,3 +91,53 @@ if ID_LIST_FOR_PERMISSION:
 TYPESAFE_API_KEY = os.environ.get('TYPESAFE_API_KEY')
 
 GENERATE_PHOTO_CAPTION = 'GENERATE_PHOTO_CAPTION'
+
+# ---- link-сценарий (отправка фото со ссылками на соцсети) ----
+# Границы случайного дефолта для messages_until_action. Бэкенд предлагает
+# число в окне настроек, оператор подтверждает или меняет; в state попадает
+# подтверждённое значение.
+LINK_MIN_MESSAGES_UNTIL_ACTION = int(os.environ.get('LINK_MIN_MESSAGES_UNTIL_ACTION', 50))
+LINK_MAX_MESSAGES_UNTIL_ACTION = int(os.environ.get('LINK_MAX_MESSAGES_UNTIL_ACTION', 100))
+
+# Верхний предел того, что оператор может выставить руками.
+LINK_MESSAGES_UNTIL_ACTION_LIMIT = int(os.environ.get('LINK_MESSAGES_UNTIL_ACTION_LIMIT', 1000))
+
+# Сколько раз подряд сценарий может отложить отправку, когда порог уже достигнут,
+# а собеседник ждёт ответа по существу (поздоровался, спросил как дела).
+# Потолок обязателен: без него собеседник, задающий вопрос в каждом сообщении,
+# откладывает сценарий бесконечно. На последнем шаге отправляем не спрашивая —
+# порог это инструкция оператора, а проверка момента лишь уточняет её.
+LINK_MAX_POSTPONES = int(os.environ.get('LINK_MAX_POSTPONES', 3))
+# Предел длины Account.social_media_links: защита от случайной простыни в директе.
+SOCIAL_LINKS_LIMIT = int(os.environ.get('SOCIAL_LINKS_LIMIT', 20))
+
+# ---- ввод текста в композер Instagram ----
+# Задержка между нажатиями, мс. Значение выбирается случайно в этих границах
+# один раз на строку, поэтому разные сообщения печатаются с разной скоростью.
+# Дефолты совпадают с тем, что уже было зашито в отправке обычного текста.
+TYPING_DELAY_MIN_MS = float(os.environ.get('TYPING_DELAY_MIN_MS', 30))
+TYPING_DELAY_MAX_MS = float(os.environ.get('TYPING_DELAY_MAX_MS', 90))
+
+# ---- отправка медиа ----
+# Сколько ждать вердикта по заливке: успеха ИЛИ отказа, что придёт раньше.
+# Успех приходит за секунду-две, а отказ — примерно через 14 с: Instagram
+# внутри сам делает две попытки записи по 7 с (видно в теле ответа 400).
+# Поэтому потолок 20 с: в нормальном случае он ничего не стоит, а при отказе
+# мы успеваем узнать о нём ДО нажатия Enter, даже если подпись короткая.
+MEDIA_VERDICT_TIMEOUT_MS = int(os.environ.get('MEDIA_VERDICT_TIMEOUT_MS', 20_000))
+
+# Сколько раз перевложить файл, если Instagram отказал. Их собственные
+# повторы идут с тем же идентификатором заливки и помечены retriable=false —
+# смысл есть только в новой сессии, то есть в повторном прикреплении.
+MEDIA_UPLOAD_RETRIES = int(os.environ.get('MEDIA_UPLOAD_RETRIES', 2))
+
+# Отменять ли отправку, когда заливка вложения провалилась.
+# Instagram отвечал 400 на все попытки загрузки, и Enter в этом случае
+# отправлял одну подпись без фото: для link-сценария это худший исход —
+# сообщение со ссылками ушло, сценарий закрылся, а фото собеседник не увидел.
+# Лучше оставить сообщение неотправленным и повторить.
+ABORT_SEND_ON_UPLOAD_FAILURE = os.environ.get(
+    'ABORT_SEND_ON_UPLOAD_FAILURE', 'true').lower() == 'true'
+
+# Сколько ждать подтверждения отправки: композер очистился, вложение ушло.
+SEND_CONFIRM_TIMEOUT_MS = int(os.environ.get('SEND_CONFIRM_TIMEOUT_MS', 20_000))

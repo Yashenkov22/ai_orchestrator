@@ -37,6 +37,8 @@ SCOPE_BY_EVENT_TYPE = {
     'Thread process block': ScopeEnum.THREADS_READ.value,
     'Thread has blocked': ScopeEnum.THREADS_READ.value,
     'thread coffee state changed': ScopeEnum.THREADS_READ.value,
+    'thread link state changed': ScopeEnum.THREADS_READ.value,
+    'thread scenario state changed': ScopeEnum.THREADS_READ.value,
 }
 
 

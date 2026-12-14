@@ -5,9 +5,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.base import Account, CoffeeScenarioPhoto, Thread, Message
 
-from utils.ai import generate_caption_to_coffee_scenario_photo, generate_new_message_to_thread, generate_new_message_to_thread_coffee_scenario, like_jev_ai_request, select_photo_for_thread
-from utils.enums import CoffeeStepTypeSchema
-from utils.schemas import CoffeeStateSchema, GeneratedAnswerSchema
+from utils.ai import (ask_is_photo_requested, generate_caption_to_coffee_scenario_photo,
+                     generate_new_message_to_thread, generate_new_message_to_thread_coffee_scenario,
+                     like_jev_ai_request, select_photo_for_thread)
+from utils.enums import CoffeeStepTypeSchema, ScenarioPhotoPurposeEnum
+from utils.schemas import CoffeeStateSchema, GeneratedAnswerSchema, LinkStateSchema
 
 # from typesafe_sdk import AsyncTypeSafeClient, Choice, Noul
 
@@ -664,3 +666,93 @@ async def do_current_step_coffee_scenario(jev_data: dict,
 
     
 
+
+
+# ---------------------------------------------------------------------------
+# Link-сценарий: одно фото + ссылки на соцсети подписью.
+# ---------------------------------------------------------------------------
+
+def normalize_social_links(social_media_links: list | None) -> list[str]:
+    """Ссылки в том виде, в каком они уйдут в сообщение.
+
+    Порядок — как в массиве: его задаёт оператор, ARRAY его сохраняет.
+    Пустые строки и повторы отбрасываются; снимок в link_state.sent_links
+    собирается этой же функцией, чтобы совпадать с отправленным текстом.
+    """
+    links = []
+
+    for link in (social_media_links or []):
+        if not isinstance(link, str):
+            continue
+
+        link = link.strip()
+
+        if link and link not in links:
+            links.append(link)
+
+    return links
+
+
+def format_social_links(social_media_links: list | None) -> str:
+    """Блок ссылок для подписи: по одной ссылке в строке, без названий соцсетей."""
+    return '\n'.join(normalize_social_links(social_media_links))
+
+
+def pick_link_scenario_photo(scenario_photos: list[CoffeeScenarioPhoto] | None) -> CoffeeScenarioPhoto | None:
+    """Случайное фото с purpose='links'.
+
+    Таблица coffee_scenario_photos общая для сценариев, поэтому фильтр
+    по purpose обязателен: без него в link-сценарий уедет кофейное фото.
+    """
+    photos = [photo for photo in (scenario_photos or [])
+              if photo.purpose == ScenarioPhotoPurposeEnum.LINKS]
+
+    if not photos:
+        return None
+
+    shuffle(photos)
+
+    return photos[0]
+
+
+async def do_link_scenario_step(thread: Thread,
+                                account: Account,
+                                scenario_photos: list[CoffeeScenarioPhoto] | None,
+                                last_messages: str,
+                                account_utc: str | None = None) -> GeneratedAnswerSchema | None:
+    """Готовит сообщение со фото и ссылками. None — отправлять нечего.
+
+    Ссылки дописывает код, а не модель: модель ссылку переврёт. В промпте
+    ей прямо запрещено писать адреса (см. ask-ветку 'links' в utils.ai).
+    """
+    photo = pick_link_scenario_photo(scenario_photos)
+
+    if not photo:
+        print(f' -> link scenario: у аккаунта {account.id} нет фото с purpose=links')
+        return None
+
+    links_block = format_social_links(account.social_media_links)
+
+    if not links_block:
+        print(f' -> link scenario: у аккаунта {account.id} не заполнены social_media_links')
+        return None
+
+    caption = await generate_caption_to_coffee_scenario_photo(
+        account_info=account.information,
+        thread=thread,
+        new_messages=last_messages,
+        purpose=ScenarioPhotoPurposeEnum.LINKS.value,
+        photo_description=photo.description,
+        account_utc=account_utc,
+    )
+
+    message_text = f'{(caption or "").strip()}\n\n{links_block}'.strip()
+
+    attachment = {
+        'media_type': 'photo',
+        'media_url': photo.media_url,
+        'purpose': photo.purpose,
+    }
+
+    return GeneratedAnswerSchema(text=message_text,
+                                  attachment=attachment)

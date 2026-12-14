@@ -42,18 +42,24 @@ from db.queries import (check_insta_user, check_new_messages_in_thread,
 from db.base import Attachment, Message, Thread, Account, CommentNotification
 
 from utils.ai import ai_extract_user_info, generate_new_message_to_thread, generate_thread_context
-from utils.enums import CoffeeStatusEnum, MessageStatusEnum, ThreadColorEnum, MessageTypeEnum
+from utils.enums import (CoffeeStatusEnum, MessageStatusEnum, ThreadColorEnum, MessageTypeEnum,
+                         LinkStatusEnum, ScenarioKindEnum,
+                         COFFEE_TERMINAL_STATUSES, LINK_TERMINAL_STATUSES)
 
 from utils.base import (dismiss_notifications_popup,
                         generate_valid_media_url,
+                        is_media_upload_response,
                         is_video_thumbnail_response,
                         try_get_profile_port,
                         get_raw_messages_log_and_new_last_message_id)
 
-from utils.schemas import CoffeeStateSchema
+from utils.schemas import CoffeeStateSchema, LinkStateSchema
 from websocket.redis_listener import publish_event
 
-from config import LIMIT_FOR_RAW_LOG_MESSAGES, VISION_BROWSER_HOST, MEDIA_PATH
+from config import (ABORT_SEND_ON_UPLOAD_FAILURE, LIMIT_FOR_RAW_LOG_MESSAGES,
+                    MEDIA_PATH, MEDIA_UPLOAD_RETRIES,
+                    MEDIA_VERDICT_TIMEOUT_MS, SEND_CONFIRM_TIMEOUT_MS,
+                    TYPING_DELAY_MAX_MS, TYPING_DELAY_MIN_MS, VISION_BROWSER_HOST)
 
 # === Конфигурация ===
 
@@ -1765,14 +1771,241 @@ async def approve_request_chat(page, thread_url: str):
         return False
 
 
+COMPOSER_IS_EMPTY_JS = """() => {
+    const el = document.querySelectorAll('div[role="textbox"]');
+    const last = el[el.length - 1];
+    return last && last.innerText.trim() === '';
+}"""
+
+
+async def wait_composer_cleared(page, timeout: int = SEND_CONFIRM_TIMEOUT_MS) -> bool:
+    """Очистился ли композер — признак того, что сообщение ушло.
+
+    Надёжнее сетевого ответа: Instagram шлёт десятки POST'ов на /graphql
+    постоянно, и совпадение «любой graphql POST за 20 секунд» подтверждает
+    не отправку, а то, что страница жива. А отправка вложения может вообще
+    не пройти через graphql, и тогда ожидание гарантированно истекает —
+    сообщение уходит, но в базе остаётся moderated.
+    """
+    try:
+        await page.wait_for_function(COMPOSER_IS_EMPTY_JS, timeout=timeout)
+        return True
+    except Exception as ex:
+        print(f' - композер не очистился за {timeout} мс: {ex}')
+        return False
+
+
+ATTACHMENT_PREVIEW_SELECTOR = 'button[aria-label^="Remove"], [aria-label^="Remove"]'
+
+
+async def reattach_media(page, inp, probe, media_url: str) -> None:
+    """Снимает вложение и прикрепляет заново — новая сессия заливки.
+
+    Собственные повторы Instagram идут с тем же идентификатором заливки и
+    помечены retriable=false, так что ждать от них толку нет. Шанс даёт
+    только новое прикрепление: у него будет новый идентификатор.
+    """
+    try:
+        remove = page.locator(ATTACHMENT_PREVIEW_SELECTOR).first
+
+        if await remove.count():
+            await remove.click()
+            await asyncio.sleep(1.0)
+        else:
+            print(' - кнопки снятия вложения нет, прикрепляю поверх')
+    except Exception as ex:
+        print(f' - снять вложение не удалось ({ex}), прикрепляю поверх')
+
+    probe.reset_upload()
+
+    await inp.set_input_files(media_url)
+    await asyncio.sleep(2.5)
+
+    try:
+        await page.wait_for_selector(ATTACHMENT_PREVIEW_SELECTOR, timeout=20000)
+    except Exception as ex:
+        print(f' - превью вложения после повтора не появилось: {ex}')
+
+
+class MediaSendProbe:
+    """Слушает трафик во время отправки вложения.
+
+    Решает две задачи. Первая — дождаться заливки байтов, если её вообще
+    видно. Вторая, и сейчас более важная, — собрать, что Instagram реально
+    запрашивает: адреса загрузки менялись, и угадывать их вслепую больше
+    смысла нет. Сводка пишется в лог после каждой отправки медиа.
+
+    Слушателя вешать ДО set_input_files.
+    """
+
+    # Сколько адресов держать в сводке, чтобы лог не разносило.
+    URL_SAMPLE_LIMIT = 40
+
+    def __init__(self, page):
+        self._page = page
+        self._upload_done = asyncio.Event()
+        # Ставится и на успех, и на отказ: ждать нужно любой из двух исходов.
+        self._verdict = asyncio.Event()
+        # Ссылка закрепляется один раз: обращение к self._on_response каждый
+        # раз создаёт новый объект связанного метода, и снять слушателя по
+        # нему было бы не гарантировано.
+        self._handler = self._on_response
+
+        self.upload_responses: list[tuple[str, int]] = []
+        self.upload_failures: list[tuple[str, int, str]] = []
+        # upload_failures чистится перед каждым повтором, а этот счёт — нет.
+        self.total_upload_failures = 0
+        self.xhr_urls: list[str] = []
+
+    async def _on_response(self, response):
+        try:
+            resource_type = response.request.resource_type
+            url = response.url
+
+            if resource_type in ('xhr', 'fetch'):
+                short = url.split('?')[0]
+
+                if short not in self.xhr_urls and len(self.xhr_urls) < self.URL_SAMPLE_LIMIT:
+                    self.xhr_urls.append(short)
+
+            if is_media_upload_response(response):
+                short = url.split('?')[0]
+                self.upload_responses.append((short, response.status))
+
+                if response.status in (200, 201):
+                    self._upload_done.set()
+                    self._verdict.set()
+                else:
+                    # Тело ответа — единственное, что объясняет 400. Без него
+                    # остаётся только гадать, почему Instagram отказал.
+                    try:
+                        body = (await response.text())[:500]
+                    except Exception as ex:
+                        body = f'<тело не прочиталось: {ex}>'
+
+                    self.upload_failures.append((short, response.status, body))
+                    self.total_upload_failures += 1
+                    self._verdict.set()
+
+        except Exception as ex:
+            # Слушатель не должен ронять отправку ни при каких ответах.
+            print(f' - ошибка в наблюдателе за трафиком: {ex}')
+
+    def start(self):
+        self._page.on('response', self._handler)
+
+    def stop(self):
+        try:
+            self._page.remove_listener('response', self._handler)
+        except Exception:
+            pass
+
+    @property
+    def upload_rejected(self) -> bool:
+        """Попытки заливки были, и ни одна не удалась."""
+        return bool(self.upload_failures) and not self._upload_done.is_set()
+
+    async def wait_verdict(self, timeout_ms: int = MEDIA_VERDICT_TIMEOUT_MS) -> str:
+        """Ждёт исхода заливки: 'ok', 'rejected' или 'unknown'.
+
+        Ждём оба исхода сразу, а не только успех: отказ приходит позже успеха
+        (Instagram внутри делает две попытки по 7 с), и узнать о нём надо ДО
+        нажатия Enter, иначе уйдёт одна подпись без фото.
+        """
+        await self._wait(self._verdict, timeout_ms)
+
+        if self._upload_done.is_set():
+            return 'ok'
+
+        if self.upload_failures:
+            return 'rejected'
+
+        return 'unknown'
+
+    def reset_upload(self):
+        """Забыть исход прошлой попытки перед повторным прикреплением."""
+        self._upload_done.clear()
+        self._verdict.clear()
+        self.upload_failures.clear()
+
+    @staticmethod
+    async def _wait(event: asyncio.Event, timeout_ms: int) -> bool:
+        if event.is_set():
+            return True
+
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout_ms / 1000)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    def log_summary(self):
+        """Печатает, что видел в трафике.
+
+        Подробности — только когда что-то пошло не так: на удачной отправке
+        достаточно одной строки, иначе лог тонет в адресах.
+        """
+        if self._upload_done.is_set() and not self.total_upload_failures:
+            print(f'   заливка: {len(self.upload_responses)} отв., отказов нет')
+            return
+
+        print(' --- трафик отправки медиа ---')
+        print(f'   ответы заливки: {self.upload_responses or "ни одного"}')
+        print(f'   всего отказов заливки: {self.total_upload_failures}')
+
+        for url, status, body in self.upload_failures:
+            print(f'   ОТКАЗ заливки {status} на {url}')
+            print(f'     тело ответа: {body}')
+
+        print(f'   xhr/fetch адреса ({len(self.xhr_urls)}):')
+
+        for url in self.xhr_urls:
+            print(f'     {url}')
+
+        print(' --- конец сводки ---')
+
+
+async def human_type_into(box, text: str):
+    """Посимвольный ввод в локатор с задержкой между нажатиями.
+
+    Задержка выбирается случайно на каждый вызов, так что скорость печати
+    разнится от строки к строке. Таймаут считается от длины: иначе длинный
+    текст не успевает допечататься за дефолтные 30 секунд Playwright.
+    """
+    char_delay = random.uniform(TYPING_DELAY_MIN_MS, TYPING_DELAY_MAX_MS)
+    type_timeout = int(len(text) * char_delay) + 5_000
+
+    await box.press_sequentially(text, delay=char_delay, timeout=type_timeout)
+
+
 async def type_caption(page, box, text: str):
-    """Ввод текста в Lexical-композер Instagram с поддержкой переносов строк."""
+    """Ввод подписи в Lexical-композер Instagram, с переносами строк.
+
+    Печатает посимвольно, а не вставляет строку целиком: подпись к фото —
+    такое же сообщение живому человеку, как и обычный текст, и появляться
+    оно должно так же. Обычная отправка текста печатает посимвольно уже
+    давно (playwright_send_message, ветка без вложения), здесь было
+    единственное место, где текст возникал в поле мгновенно.
+
+    Если посимвольный ввод не удался, строка вставляется целиком: потерять
+    отправку хуже, чем отправить её не тем способом. Такой случай пишется в
+    лог — если он частый, дело не в способе ввода.
+    """
     lines = text.split('\n')
+
     for i, line in enumerate(lines):
         if line:
-            await page.keyboard.insert_text(line)   # быстрее и надёжнее, чем type()
+            try:
+                await human_type_into(box, line)
+            except Exception as ex:
+                print(f' -> посимвольный ввод не удался ({ex}), вставляю строку целиком')
+                await page.keyboard.insert_text(line)
+
         if i < len(lines) - 1:
             await page.keyboard.press('Shift+Enter')  # перенос строки без отправки
+            # пауза между строками: человек не переходит на новую мгновенно
+            await human_pause(0.15, 0.4)
+
     await asyncio.sleep(0.3)
 
 
@@ -1938,14 +2171,22 @@ async def playwright_send_message(message: Message,
                 
                 # media_url_for_send = f'/Users/skxnny/web/ai_orchestrator{media_url}'
 
+                probe = MediaSendProbe(thread_for_send_message_page)
+
                 try:
+                    # Слушатель до set_input_files: иначе ответ о загрузке
+                    # успевает прийти раньше, чем мы начали слушать.
+                    probe.start()
+
                     inp = thread_for_send_message_page.locator('input[type="file"]')
 
                     await inp.set_input_files(media_url_for_send)   # абсолютный путь
                     await asyncio.sleep(2.5)
 
                     if media == 'photo':
-                            # ждём появления превью вложения (кнопка "Remove")
+                            # Превью вложения (кнопка "Remove"). Говорит только о
+                            # том, что файл принят локально: картинка рисуется из
+                            # блоба и появляется задолго до конца загрузки.
                             await thread_for_send_message_page.wait_for_selector(
                                 'button[aria-label^="Remove"], [aria-label^="Remove"]',
                                 timeout=20000)
@@ -1960,31 +2201,92 @@ async def playwright_send_message(message: Message,
                     if caption:
                         await type_caption(thread_for_send_message_page, box, caption)
 
-                    # ловим РЕАЛЬНЫЙ сетевой ответ на отправку, не DOM
-                    if media == 'photo':
-                        async with thread_for_send_message_page.expect_response(
-                            lambda r: '/graphql' in r.url and r.request.method == 'POST',
-                            timeout=20000
-                        ) as resp_info:
-                            await thread_for_send_message_page.keyboard.press("Enter")
+                    # Короткая отсрочка, а не гейт. Длинное ожидание здесь уже
+                    # пробовали: признак заливки не совпал с реальными адресами
+                    # Instagram, фото имело больше минуты и всё равно не ушло —
+                    # то есть причина не в гонке. Минуту к задаче это добавляло.
+                    verdict = await probe.wait_verdict()
 
-                        response = await resp_info.value
-                        send_success = response.status == 200
-                        print(" + фото отправлено")
+                    # Повторяем прикрепление, а не отправку: отказ приходит от
+                    # сервиса загрузки Instagram, и новая попытка имеет смысл
+                    # только с новой сессией заливки.
+                    for attempt in range(1, MEDIA_UPLOAD_RETRIES + 1):
+                        if verdict != 'rejected':
+                            break
 
-                    elif media == 'video':
-                        async with thread_for_send_message_page.expect_response(
-                            is_video_thumbnail_response,
-                            timeout=30000  # видео может обрабатываться дольше, чем фото
-                        ) as resp_info:
-                            await thread_for_send_message_page.keyboard.press("Enter")
+                        print(f' - заливка отклонена, перевкладываю файл'
+                              f' (попытка {attempt} из {MEDIA_UPLOAD_RETRIES})')
 
-                            response = await resp_info.value
-                            send_success = response.status == 200                            
-                        print(" + видео отправлено")
+                        await reattach_media(
+                            thread_for_send_message_page, inp, probe,
+                            media_url_for_send)
+
+                        verdict = await probe.wait_verdict()
+
+                    if verdict == 'ok':
+                        print(' + заливка байтов подтверждена')
+                    elif verdict == 'rejected':
+                        # Instagram отказал на все попытки заливки (в логах это
+                        # были 400 на rupload.instagram.com/messenger_image).
+                        # Нажать Enter здесь — значит отправить одну подпись без
+                        # фото: для link-сценария это худший исход, собеседник
+                        # получит ссылки без фото, а сценарий закроется.
+                        print(f' ! заливка вложения отклонена Instagram'
+                              f' ({probe.total_upload_failures} отказ.,'
+                              f' включая перевложения)')
+
+                        if ABORT_SEND_ON_UPLOAD_FAILURE:
+                            # Автоповтора тут нет: arq повторяет только по
+                            # Retry, а бросать его вслепую нельзя — Instagram
+                            # отказал пять раз подряд, и немедленный повтор
+                            # упрётся в то же самое. Сообщение остаётся в
+                            # moderated, оператор видит его неотправленным.
+                            print(' ! отправку отменяю: сообщение остаётся'
+                                  ' неотправленным, статус moderated')
+                            raise RuntimeError(
+                                'media upload rejected by instagram: '
+                                f'{[(u, st) for u, st, _ in probe.upload_failures]}')
+
+                        print(' - ABORT_SEND_ON_UPLOAD_FAILURE выключен,'
+                              ' отправляю без фото')
+                    else:
+                        print(f' - исход заливки неизвестен за'
+                              f' {MEDIA_VERDICT_TIMEOUT_MS} мс, отправляю'
+                              f' (сводка трафика будет ниже)')
+
+                    await human_pause(0.4, 1.0)
+                    await thread_for_send_message_page.keyboard.press("Enter")
+
+                    # Подтверждение по DOM: композер очистился — значит ушло.
+                    # Прежняя проверка ловила любой POST на /graphql, а это у
+                    # Instagram фоновый шум; при вложении она часто не
+                    # срабатывала вовсе, и сообщение оставалось moderated.
+                    send_success = await wait_composer_cleared(thread_for_send_message_page)
+
+                    if send_success:
+                        print(f' + {media} отправлено (композер очистился)')
+                    else:
+                        print(f' - отправку {media} подтвердить не удалось')
+
+                    if media == 'video' and send_success:
+                        # Необязательное наблюдение: превью видео готово. На
+                        # успех отправки не влияет — видео уже ушло, дальше его
+                        # обрабатывает Instagram.
+                        try:
+                            await thread_for_send_message_page.wait_for_event(
+                                'response',
+                                predicate=is_video_thumbnail_response,
+                                timeout=30000)
+                            print(' + превью видео получено')
+                        except Exception:
+                            print(' - превью видео не дождались (на отправку не влияет)')
 
                 except Exception as ex:
                     print('ERROR WITH TRY SEND MESSAGE', ex)
+                finally:
+                    # Сводка нужна при любом исходе: по ней правятся признаки.
+                    probe.log_summary()
+                    probe.stop()
 
             else:
                 try:
@@ -2005,11 +2307,7 @@ async def playwright_send_message(message: Message,
 
                     # подтверждение: композер очистился = сообщение ушло
                     await thread_for_send_message_page.wait_for_function(
-                        """() => {
-                            const el = document.querySelectorAll('div[role="textbox"]');
-                            const last = el[el.length - 1];
-                            return last && last.innerText.trim() === '';
-                        }""",
+                        COMPOSER_IS_EMPTY_JS,
                         timeout=15000)
                     await human_pause(0.8, 1.5)
                     print(" + текст отправлен")
@@ -2114,7 +2412,10 @@ async def try_add_messages(message_data: dict,
 
             bg_task_already_exists = False
             
-            if thread.coffee_state is not None:
+            active_scenario = get_active_scenario(thread)
+
+            if active_scenario == ScenarioKindEnum.COFFEE:
+                print(' -> inside ScenarioKindEnum.COFFEE block...')
                 coffee_state = get_coffee_state(thread)
 
                 if coffee_state.status == CoffeeStatusEnum.ACTIVE:
@@ -2146,7 +2447,27 @@ async def try_add_messages(message_data: dict,
                                 bg_task_already_exists = True
                 elif coffee_state.status == CoffeeStatusEnum.MODERATING:
                     bg_task_already_exists = True
-                    
+
+            elif active_scenario == ScenarioKindEnum.LINK:
+                print(' -> inside ScenarioKindEnum.LINK block...')
+                # Link-сценарий реагирует только на текстовые сообщения собеседника.
+                has_text_user_messages = any(msg.get('type', '') == MessageTypeEnum.TEXT and msg.get('sender', '') == 'user'
+                                             for msg in messages)
+
+                if has_text_user_messages and not bg_task_already_exists:
+                    # Обычная генерация глушится: сработает ли сценарий, решает
+                    # воркер (нужен запрос в модель), и без заглушки при
+                    # срабатывании уйдут два сообщения подряд — обычный ответ
+                    # и фото. За обычный ответ в негативной ветке отвечает сама
+                    # задача background_link_scenario.
+                    job = await redis_pool.enqueue_job(
+                        'background_link_scenario',
+                        thread.id,
+                        _queue_name='arq:ai',
+                        _job_id=f'link_scenario:{thread.id}',
+                    )
+                    bg_task_already_exists = True
+
             if thread.color_level in (ThreadColorEnum.YELLOW, ThreadColorEnum.GREY) and thread.is_pinned:
 
                 if not bg_task_already_exists:
@@ -2340,6 +2661,62 @@ async def need_run_coffee_scenario(thread: Thread,
             'coffee_state': coffee_state,
             'last_messages': last_N_messages,
         }
+
+
+def get_link_state(thread: Thread) -> LinkStateSchema | None:
+    """Состояние link-сценария или None, если его нет / JSON битый.
+
+    Вызывающий обязан проверять None: у get_coffee_state та же сигнатура,
+    и часть кода на этом уже спотыкалась (AttributeError вместо 400).
+    """
+    link_state = thread.link_state  # json или None
+
+    if not link_state:
+        return None
+
+    try:
+        if not isinstance(link_state, dict):
+            link_state = json.loads(link_state)
+
+        return LinkStateSchema.model_validate(link_state)
+    except Exception as ex:
+        print(f' -> error with validate link_state (thread {thread.id}):', ex)
+        return None
+
+
+def get_active_scenario(thread: Thread) -> str | None:
+    """Какой сценарий занимает чат: 'coffee' | 'link' | None.
+
+    Занимает всё, кроме терминальных статусов — завершённый или отменённый
+    сценарий чат освобождает. Приоритета между сценариями нет: активным
+    может быть только один, поэтому два найденных — это битые данные,
+    а не повод выбрать первый.
+    """
+    occupying = []
+
+    coffee_state = get_coffee_state(thread)
+    if coffee_state and coffee_state.status not in COFFEE_TERMINAL_STATUSES:
+        occupying.append(ScenarioKindEnum.COFFEE.value)
+
+    link_state = get_link_state(thread)
+    if link_state and link_state.status not in LINK_TERMINAL_STATUSES:
+        occupying.append(ScenarioKindEnum.LINK.value)
+
+    if len(occupying) > 1:
+        print(f' -> !!! BROKEN STATE: thread {thread.id} занят сразу несколькими '
+              f'сценариями {occupying} — исправить данные, ничего не запускаем')
+        return None
+
+    return occupying[0] if occupying else None
+
+
+def link_scenario_is_ready(link_state: LinkStateSchema | None,
+                           current_message_count: int) -> bool:
+    """Достигнут ли порог. Строго >=: parse_thread заливает историю пачками."""
+    if not link_state or link_state.status != LinkStatusEnum.ACTIVE:
+        return False
+
+    return current_message_count >= link_state.target_message_count
 
 
 def get_coffee_state(thread: Thread) -> CoffeeStateSchema:

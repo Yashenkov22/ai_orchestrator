@@ -20,9 +20,13 @@ from utils.schemas import (CreateCoffeeHomePhotoSchema, CreateCoffeeScenarioPhot
                            PatchInformationAccountSchema,
                            PatchPhotoAccountSchema, PatchUtcZoneAccountSchema, PatchViewNameAccountSchema,
                            UpdateProfileDataSchema,
-                           CreateAccountSchema)
+                           CreateAccountSchema,
+                           DetailSocialMediaLinksSchema,
+                           EditSocialMediaLinksSchema)
 from utils.dependencies import (admin_dependency,
                                 session_dependency)
+from utils.scenarios import normalize_social_links
+from utils.enums import ScenarioPhotoPurposeEnum
 
 from utils.encrypt import encrypt_password
 from utils.base import (generate_valid_media_url,
@@ -133,9 +137,16 @@ async def get_accounts(admin: admin_dependency,
 @account_router.get("/get_coffee_scenario_photo_list",
                     response_model=list[DetailCofeeScenarioPhotoSchema])
 async def create_coffee_scenario_photo(account_id: int,
-                                       marker: Literal['before', 'home_photo'],
+                                       marker: ScenarioPhotoPurposeEnum,
                                        admin: admin_dependency,
                                        session: session_dependency):
+    """Фото аккаунта одного purpose.
+
+    marker — не Literal из двух значений, а то же перечисление, которым
+    purpose пишется при создании: список обязан отдавать всё, что ручка
+    создания принимает, иначе загруженные фото нельзя увидеть
+    (`links` и `after` раньше отдавали 422).
+    """
     admin_id, is_main_admin = admin
 
     if not is_main_admin:
@@ -171,6 +182,53 @@ async def create_coffee_scenario_photo(account_id: int,
             photo_list.append(photo)
 
     return photo_list
+
+
+@account_router.get("/get_social_media_links",
+                    response_model=DetailSocialMediaLinksSchema)
+async def get_social_media_links(account_id: int,
+                                 admin: admin_dependency,
+                                 session: session_dependency):
+    """Ссылки на соцсети аккаунта — для редактора в админке.
+
+    Форма ответа совпадает с PATCH /set_social_media_links, так что окно
+    редактора разбирает оба ответа одним кодом.
+
+    Список отдаётся нормализованным (без пробелов, пустых строк и повторов) —
+    ровно в том виде и порядке, в каком он уйдёт собеседнику в подписи.
+
+    Маршрут объявлен выше GET /{account_id}: FastAPI проверяет пути в порядке
+    регистрации, и динамический маршрут перехватил бы этот путь, отдав 422.
+    """
+    admin_id, is_main_admin = admin
+
+    if not is_main_admin:
+        if account_id not in ID_LIST_FOR_PERMISSION:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                detail='Dont have permissions')
+
+    query = (
+        select(
+            Account
+        )\
+        .where(
+            Account.id == account_id
+        )
+    )
+
+    res = await execute_and_catch_db_error(session.execute(query),
+                                           session)
+
+    account: Account = res.scalar_one_or_none()
+
+    if not account:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail='Account not found')
+
+    return {
+        'account_id': account_id,
+        'social_media_links': normalize_social_links(account.social_media_links),
+    }
 
 
 # new
@@ -636,7 +694,9 @@ async def create_coffee_scenario_photo(data: CreateCoffeeScenarioPhotoSchema,
     insert_data = {
         'account_id': data.account_id,
         'media_url': data.media_url,
-        'purpose': data.purpose
+        'purpose': data.purpose,
+        'name': data.name,
+        'description': data.description,
     }
 
     scenario_photo = CoffeeScenarioPhoto(**insert_data)
@@ -737,3 +797,52 @@ async def delete_coffee_scenario_photo(photo_id: int,
     await execute_and_catch_db_error(session.commit(),
                                      session,
                                      with_rollback=True)
+
+
+@account_router.patch("/set_social_media_links",
+                      response_model=DetailSocialMediaLinksSchema)
+async def set_social_media_links(data: EditSocialMediaLinksSchema,
+                                 admin: admin_dependency,
+                                 session: session_dependency):
+    """Ссылки на соцсети аккаунта — источник для подписи link-сценария.
+
+    Список ссылок без названий соцсетей. Порядок элементов важен: в каком
+    порядке пришли — в таком уйдут в сообщение. Схему http(s) проверяет
+    схема запроса: битая ссылка уходит живому человеку в директ.
+    Полная замена списка, а не дополнение: пустой список стирает ссылки.
+    """
+    admin_id, is_main_admin = admin
+
+    if not is_main_admin:
+        if data.account_id not in ID_LIST_FOR_PERMISSION:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                detail='Dont have permissions')
+
+    query = (
+        select(
+            Account
+        )\
+        .where(
+            Account.id == data.account_id
+        )
+    )
+
+    res = await execute_and_catch_db_error(session.execute(query),
+                                           session)
+
+    account: Account = res.scalar_one_or_none()
+
+    if not account:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail='Account not found')
+
+    account.social_media_links = data.social_media_links
+
+    await execute_and_catch_db_error(session.commit(),
+                                     session,
+                                     with_rollback=True)
+
+    return {
+        'account_id': data.account_id,
+        'social_media_links': account.social_media_links,
+    }

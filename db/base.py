@@ -123,6 +123,9 @@ class Account(Base):
     last_comment_notification_at = Column(TIMESTAMP(timezone=True),  # время самого свежего обработанного коммента
                                           nullable=True,
                                           default=None)
+    social_media_links = Column(ARRAY(String),  # ['<link>', '<link>'] — только ссылки
+                                nullable=True,
+                                default=None)
     # ai settings
     ai_model_id = Column(Integer,
                          ForeignKey('ai_models.id'),
@@ -903,6 +906,20 @@ class Thread(Base):
     coffee_state = Column(JSONB,
                           nullable=True,
                           default=None)
+    link_state = Column(JSONB,
+                          nullable=True,
+                          default=None)
+
+    # link_state = {
+    #     'status': 'active',          # LinkStatusEnum
+    #     'start_message_count': 134,  # текстовых сообщений на момент активации
+    #     'messages_until_action': 22, # через сколько сработать, правится из админки
+    #     'trigger': None,             # LinkTriggerEnum — чем завершился
+    #     'sent_links': None,          # list[str] — снимок того, что реально ушло
+    #     'sent_message_id': None,
+    #     'completed_at': None,
+    # }
+    # Абсолютный порог не хранится: LinkStateSchema.target_message_count.
 
     # coffee_state = {
     #     'status': '', # возможно Enum, статус задачи/сценария

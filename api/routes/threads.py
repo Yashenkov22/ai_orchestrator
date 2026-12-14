@@ -1,5 +1,9 @@
 import json
 
+from copy import deepcopy
+from datetime import datetime, timezone
+from random import randint
+
 from fastapi import (APIRouter,
                      HTTPException,
                      status)
@@ -8,7 +12,8 @@ from sqlalchemy import select, update, and_, func, null
 from sqlalchemy.orm import joinedload
 
 from background.base import acquire_task_lock
-from db.queries import (execute_and_catch_db_error, get_N_last_messages, get_account_scenario_data_by_id)
+from db.queries import (count_text_messages_by_thread_id, execute_and_catch_db_error,
+                        get_N_last_messages, get_account_scenario_data_by_id)
 
 from db.base import (Message,
                      Thread,
@@ -25,22 +30,58 @@ from utils.schemas import (AttachmentListSchema,
                            EditThreadNotesSchema,
                            EditThreadPinMarkSchema,
                            EditThreadUnreadMarkSchema, ListThreadElementSchema,
-                           ThreadSchema)
+                           ThreadSchema,
+                           ActivateScenarioSchema,
+                           EditScenarioSchema,
+                           LinkStateSchema)
 from utils.dependencies import (admin_dependency,
                                 session_dependency,
                                 arq_dependency)
-from utils.enums import CoffeeStatusEnum
+from utils.enums import (CoffeeStatusEnum, LinkStatusEnum, ScenarioKindEnum,
+                         ScenarioPhotoPurposeEnum, LINK_TERMINAL_STATUSES)
 from utils.base import (generate_valid_insta_url,
                         generate_valid_media_url, get_raw_messages_log_and_new_last_message_id)
-from utils.scenarios import base_coffee_state
+from utils.scenarios import base_coffee_state, normalize_social_links
 
-from config import ADMIN_URL, ID_LIST_FOR_PERMISSION
-from utils.tasks import get_coffee_state
+from config import (ADMIN_URL, ID_LIST_FOR_PERMISSION,
+                    LINK_MIN_MESSAGES_UNTIL_ACTION, LINK_MAX_MESSAGES_UNTIL_ACTION)
+from utils.tasks import get_active_scenario, get_coffee_state, get_link_state
+from websocket.redis_listener import publish_event, publish_scenario_state_event
 
 
 
 thread_router = APIRouter(tags=['Treads'],
                           prefix='/threads')
+
+def link_state_for_api(thread: Thread,
+                       current_message_count: int | None = None) -> dict | None:
+    """link_state для фронта: состояние плюс вычисляемые поля.
+
+    target_message_count не хранится в state — это start_message_count +
+    messages_until_action. Складывает его бэкенд, чтобы арифметика не
+    разъехалась между воркером, ручкой и фронтом.
+    """
+    link_state = get_link_state(thread)
+
+    if not link_state:
+        return None
+
+    data = link_state.model_dump(mode="json")
+    data['target_message_count'] = link_state.target_message_count
+
+    if current_message_count is not None:
+        data['current_message_count'] = current_message_count
+        # У завершённого или отменённого сценария остатка нет: иначе фронт
+        # нарисует «осталось 5 сообщений» на том, что уже отработало.
+        data['messages_left'] = (
+            None
+            if link_state.status in LINK_TERMINAL_STATUSES
+            else max(link_state.target_message_count - current_message_count, 0)
+        )
+
+    return data
+
+
 
 # @thread_router.get("/threads")
 @thread_router.get("/list",
@@ -90,7 +131,8 @@ async def get_threads(admin: admin_dependency,
                 t.timestamp_last_seen_message.strftime("%Y-%d-%m %H:%M")
                 if t.timestamp_last_seen_message else ""
             ),
-            'coffee_state': get_coffee_state(t)
+            'coffee_state': get_coffee_state(t),
+            'link_state': link_state_for_api(t),
         })
     return thread_list
 
@@ -143,6 +185,7 @@ async def get_threads_by_account_id(account_id: int,
                 if t.timestamp_last_seen_message else ""
             ),
             'coffee_state': get_coffee_state(t),
+            'link_state': link_state_for_api(t),
         }))
     return thread_list
 
@@ -243,6 +286,13 @@ async def get_threads(admin: admin_dependency,
             'full_name': thread.insta_user.full_name,
         },
         'coffee_state': get_coffee_state(thread),
+        # Для окна правки link-сценария нужны и цель, и остаток: без них
+        # оператор правит messages_until_action вслепую (start_message_count
+        # при правке не пересчитывается, см. docs/link_scenario.md §2).
+        'link_state': link_state_for_api(
+            thread,
+            await count_text_messages_by_thread_id(thread.id, session)
+            if thread.link_state else None),
     }
     
     thread_info['context'] = thread.context or ''
@@ -714,6 +764,374 @@ async def edit_language_by_thread_id(data: EditThreadLanguageSchema,
     }
 
 
+# ---------------------------------------------------------------------------
+# Сценарии уровня чата. В чате активен не более одного: либо coffee, либо link.
+# ---------------------------------------------------------------------------
+
+# Фото, без которых сценарий упадёт при отправке. Таблица coffee_scenario_photos
+# общая для сценариев, поэтому проверять «есть хоть одно фото» нельзя: активация
+# прошла бы на чужих фото, а отправка упала бы посреди переписки.
+REQUIRED_PHOTO_PURPOSES = {
+    ScenarioKindEnum.COFFEE: (ScenarioPhotoPurposeEnum.BEFORE.value,),
+    ScenarioKindEnum.LINK: (ScenarioPhotoPurposeEnum.LINKS.value,),
+}
+
+# Что вид сценария умеет. Таблицы читаются ручкой /scenario/kinds, поэтому
+# новый сценарий — это член ScenarioKindEnum плюс строки здесь: вкладка
+# на фронте появится без его релиза.
+SCENARIO_KIND_TITLES = {
+    ScenarioKindEnum.COFFEE: 'Сценарий кофе',
+    ScenarioKindEnum.LINK: 'Ссылки',
+}
+# Виды с порогом сообщений: только у них есть messages_until_action и marker 'edit'.
+SCENARIO_KINDS_WITH_THRESHOLD = (ScenarioKindEnum.LINK,)
+# Виды, которым нужны ссылки аккаунта. Остальным social_media_links
+# не отдаётся вовсе: на вкладке кофе ссылкам в предпросмотре делать нечего.
+SCENARIO_KINDS_WITH_SOCIAL_LINKS = (ScenarioKindEnum.LINK,)
+
+
+def scenario_response(kind: ScenarioKindEnum,
+                      thread_id: int,
+                      state: dict | None) -> dict:
+    """Ответ ручек сценария: состояние под двумя ключами.
+
+    `state` — фиксированный ключ для общей модалки, `<kind>_state` — прежний,
+    на который уже опирается фронт. Один и тот же объект, не копия данных.
+    """
+    kind_value = getattr(kind, 'value', kind)
+
+    return {
+        'thread_id': thread_id,
+        'kind': kind_value,
+        'state': state,
+        f'{kind_value}_state': state,
+    }
+
+
+async def load_thread_for_scenario(thread_id: int,
+                                   admin,
+                                   session) -> Thread:
+    """Тред с аккаунтом плюс проверка прав админа."""
+    admin_id, is_main_admin = admin
+
+    query = (
+        select(Thread)
+        .options(joinedload(Thread.account))
+        .where(Thread.id == thread_id)
+    )
+
+    result = await execute_and_catch_db_error(session.execute(query),
+                                              session)
+
+    thread: Thread = result.scalar_one_or_none()
+
+    if not thread:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail='Thread not found')
+
+    if not is_main_admin:
+        if thread.account_id not in ID_LIST_FOR_PERMISSION:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+
+    return thread
+
+
+async def check_scenario_readiness(thread: Thread,
+                                   kind: ScenarioKindEnum,
+                                   session) -> dict:
+    """Готов ли чат к активации сценария.
+
+    Возвращает причины отказа, а не бросает исключение: эти же данные нужны
+    ручке defaults, чтобы окно настроек показало проблему заранее, а не после
+    того, как оператор его заполнил.
+    """
+    occupied_by = get_active_scenario(thread)
+
+    purposes = REQUIRED_PHOTO_PURPOSES[kind]
+
+    account_photos = await get_account_scenario_data_by_id(thread.account_id,
+                                                            session)
+
+    photos_available = len([photo for photo in (account_photos or [])
+                            if photo.purpose in purposes])
+
+    uses_social_links = kind in SCENARIO_KINDS_WITH_SOCIAL_LINKS
+
+    social_media_links = (normalize_social_links(thread.account.social_media_links)
+                          if uses_social_links else None)
+
+    reasons = []
+
+    if occupied_by:
+        reasons.append(f'thread is occupied by {occupied_by} scenario')
+
+    if not photos_available:
+        reasons.append(f'account has no photos with purpose in {list(purposes)}')
+
+    if uses_social_links and not social_media_links:
+        reasons.append('account has no social_media_links')
+
+    return {
+        'can_activate': not reasons,
+        'blocked_by': occupied_by,
+        'reasons': reasons,
+        'photos_available': photos_available,
+        'social_media_links': social_media_links,
+    }
+
+
+@thread_router.get("/scenario/kinds")
+async def get_scenario_kinds(admin: admin_dependency):
+    """Виды сценариев: из чего строить вкладки модалки. Ничего не читает из БД.
+
+    Список собирается обходом ScenarioKindEnum, а не перечислением вручную:
+    забыть здесь новый вид нельзя, он появится сам — максимум без человеческого
+    заголовка. photo_purposes и uses_social_links говорят, что нужно аккаунту,
+    чтобы вид вообще можно было активировать.
+    """
+    return [
+        {
+            'kind': kind.value,
+            'title': SCENARIO_KIND_TITLES.get(kind, kind.value),
+            'has_threshold': kind in SCENARIO_KINDS_WITH_THRESHOLD,
+            'photo_purposes': list(REQUIRED_PHOTO_PURPOSES.get(kind, ())),
+            'uses_social_links': kind in SCENARIO_KINDS_WITH_SOCIAL_LINKS,
+        }
+        for kind in ScenarioKindEnum
+    ]
+
+
+@thread_router.get("/scenario/defaults")
+async def get_scenario_defaults(thread_id: int,
+                                kind: ScenarioKindEnum,
+                                admin: admin_dependency,
+                                session: session_dependency):
+    """Предложение бэкенда для окна настроек. Ничего не пишет.
+
+    Для link отдаёт messages_until_action: случайное число из заданных границ.
+    Это именно предложение — в state попадает то, что пришлёт POST. Повторное
+    открытие окна предложит другое число, поэтому окно правки идущего сценария
+    должно показывать сохранённое значение, а не вызывать эту ручку.
+    """
+    thread = await load_thread_for_scenario(thread_id,
+                                             admin,
+                                             session)
+
+    readiness = await check_scenario_readiness(thread,
+                                                kind,
+                                                session)
+
+    response = {
+        'thread_id': thread_id,
+        'kind': kind,
+        **readiness,
+    }
+
+    if kind == ScenarioKindEnum.LINK:
+        current_message_count = await count_text_messages_by_thread_id(thread_id,
+                                                                        session)
+        messages_until_action = randint(LINK_MIN_MESSAGES_UNTIL_ACTION,
+                                         LINK_MAX_MESSAGES_UNTIL_ACTION)
+
+        response.update({
+            'current_message_count': current_message_count,
+            'messages_until_action': messages_until_action,
+            'target_message_count': current_message_count + messages_until_action,
+        })
+
+    return response
+
+
+@thread_router.post("/scenario/activate")
+async def activate_scenario(data: ActivateScenarioSchema,
+                            redis_pool: arq_dependency,
+                            admin: admin_dependency,
+                            session: session_dependency):
+    """Активация сценария значением, подтверждённым оператором."""
+    thread = await load_thread_for_scenario(data.thread_id,
+                                             admin,
+                                             session)
+
+    readiness = await check_scenario_readiness(thread,
+                                                data.kind,
+                                                session)
+
+    if not readiness['can_activate']:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail='; '.join(readiness['reasons']))
+
+    if data.kind == ScenarioKindEnum.LINK:
+        # start_message_count читается здесь, а не в defaults: между открытием
+        # окна и нажатием «активировать» могли прийти сообщения. Дрейф допустим,
+        # поэтому ручка возвращает фактически записанное состояние.
+        start_message_count = await count_text_messages_by_thread_id(data.thread_id,
+                                                                      session)
+
+        link_state = LinkStateSchema(status=LinkStatusEnum.ACTIVE,
+                                     start_message_count=start_message_count,
+                                     messages_until_action=data.messages_until_action)
+
+        # Словарём, а не json.dumps: в JSONB должен лежать объект, иначе
+        # по колонке нельзя фильтровать в SQL.
+        thread.link_state = link_state.model_dump(mode="json")
+
+        await execute_and_catch_db_error(session.commit(),
+                                         session,
+                                         with_rollback=True)
+
+        # Фоновую задачу не ставим: messages_until_action >= 1, значит цель
+        # выше текущего счёта и прямо сейчас делать нечего.
+        link_state_payload = link_state_for_api(thread,
+                                                 start_message_count)
+
+        await publish_scenario_state_event(redis_pool,
+                                           thread_id=thread.id,
+                                           kind=data.kind,
+                                           state=link_state_payload,
+                                           account_id=thread.account_id,
+                                           origin_admin_id=admin.id)
+
+        return scenario_response(data.kind,
+                                 thread.id,
+                                 link_state_payload)
+
+    thread.coffee_state = deepcopy(base_coffee_state)
+
+    await execute_and_catch_db_error(session.commit(),
+                                     session,
+                                     with_rollback=True)
+
+    job = await redis_pool.enqueue_job(
+        'background_coffee_scenario',
+        thread.id,
+        _queue_name='arq:ai',
+    )
+
+    print(f' -> bg task after createing scenario - {job.job_id if job else None}...')
+
+    await publish_scenario_state_event(redis_pool,
+                                       thread_id=thread.id,
+                                       kind=data.kind,
+                                       state=thread.coffee_state,
+                                       account_id=thread.account_id,
+                                       origin_admin_id=admin.id)
+
+    return scenario_response(data.kind,
+                             thread.id,
+                             thread.coffee_state)
+
+
+@thread_router.post("/scenario/edit")
+async def edit_scenario(data: EditScenarioSchema,
+                        redis_pool: arq_dependency,
+                        admin: admin_dependency,
+                        session: session_dependency):
+    """Пауза, возобновление, завершение, удаление; для link — правка порога."""
+    thread = await load_thread_for_scenario(data.thread_id,
+                                             admin,
+                                             session)
+
+    if data.kind == ScenarioKindEnum.LINK:
+        link_state = get_link_state(thread)
+
+        if not link_state:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail='Link scenario not found')
+
+        is_deleted = data.marker == 'delete'
+
+        if is_deleted:
+            # null(), а не None: для JSONB None пишется как json 'null',
+            # а нужен SQL NULL.
+            thread.link_state = null()
+        else:
+            if data.marker == 'pause':
+                link_state.status = LinkStatusEnum.PAUSE
+            elif data.marker == 'activate':
+                link_state.status = LinkStatusEnum.ACTIVE
+            elif data.marker == 'complete':
+                link_state.status = LinkStatusEnum.COMPLETED
+                link_state.completed_at = datetime.now(tz=timezone.utc)
+            elif data.marker == 'edit':
+                # start_message_count не пересчитывается: поле остаётся
+                # снимком момента активации. Поэтому ручка возвращает цель
+                # и остаток — иначе оператор правит число вслепую.
+                link_state.messages_until_action = data.messages_until_action
+
+                # Счётчик откладываний относился к прежней цели: оператор
+                # перенацелил сценарий, и вежливость считается заново. Иначе
+                # сценарий с исчерпанным потолком отправит на первом же
+                # сообщении после правки, не спрашивая.
+                link_state.postponed_count = 0
+                link_state.last_postponed_at = None
+
+            thread.link_state = link_state.model_dump(mode="json")
+
+        await execute_and_catch_db_error(session.commit(),
+                                         session,
+                                         with_rollback=True)
+
+        if is_deleted:
+            # После null() в поле лежит SQL-конструкция, а не данные:
+            # читать его обратно нельзя, да и нечего.
+            link_state_payload = None
+        else:
+            current_message_count = await count_text_messages_by_thread_id(data.thread_id,
+                                                                            session)
+            link_state_payload = link_state_for_api(thread,
+                                                     current_message_count)
+
+        await publish_scenario_state_event(redis_pool,
+                                           thread_id=thread.id,
+                                           kind=data.kind,
+                                           state=link_state_payload,
+                                           account_id=thread.account_id,
+                                           origin_admin_id=admin.id)
+
+        return scenario_response(data.kind,
+                                 thread.id,
+                                 link_state_payload)
+
+    coffee_state = get_coffee_state(thread)
+
+    if not coffee_state:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail='Coffee scenario not found')
+
+    if data.marker == 'delete':
+        thread.coffee_state = null()
+        coffee_state_payload = None
+    else:
+        if data.marker == 'pause':
+            coffee_state.status = CoffeeStatusEnum.PAUSE
+        elif data.marker == 'activate':
+            coffee_state.status = CoffeeStatusEnum.ACTIVE
+        elif data.marker == 'complete':
+            coffee_state.status = CoffeeStatusEnum.COMPLETED
+
+        thread.coffee_state = coffee_state.model_dump(mode="json")
+        coffee_state_payload = thread.coffee_state
+
+    await execute_and_catch_db_error(session.commit(),
+                                     session,
+                                     with_rollback=True)
+
+    # Кофе-ветка раньше не публиковала событие: соседние вкладки админки
+    # узнавали о паузе только после перезагрузки страницы.
+    await publish_scenario_state_event(redis_pool,
+                                       thread_id=thread.id,
+                                       kind=data.kind,
+                                       state=coffee_state_payload,
+                                       account_id=thread.account_id,
+                                       origin_admin_id=admin.id)
+
+    return scenario_response(data.kind,
+                             thread.id,
+                             coffee_state_payload)
+
+
+# --- легаси-URL: оставлены для текущего фронта, логика у них общая ---
+
 @thread_router.post("/activate_coffee_scenario_by_thread_id")
 async def create_scenario_thread_by_thread_id(data: EditThreadFullParseSchema,
                                               redis_pool: arq_dependency,
@@ -723,99 +1141,21 @@ async def create_scenario_thread_by_thread_id(data: EditThreadFullParseSchema,
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
                             detail='Wrong request')
 
-    admin_id, is_main_admin = admin
-
-    query = (
-        select(Thread)
-        .where(
-            Thread.id == data.thread_id,
-        )
-    )
-
-    result = await execute_and_catch_db_error(session.execute(query),
-                                              session)
-    
-    thread: Thread = result.scalar_one_or_none()
-
-    if not thread:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail='Thread not found')
-
-    if not is_main_admin:
-        if thread.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
-
-    if thread.coffee_state is not None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
-                            detail='Scenario already exists')
-
-    account_photos = await get_account_scenario_data_by_id(thread.account_id,
-                                                           session)
-
-    if not account_photos:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail='Account photos not found')
-
-    json_coffee_state = json.dumps(base_coffee_state)
-    thread.coffee_state = json_coffee_state
-
-    await execute_and_catch_db_error(session.commit(),
-                                     session,
-                                     with_rollback=True)
-
-
-    job = await redis_pool.enqueue_job(
-        'background_coffee_scenario',
-        thread.id,
-        _queue_name='arq:ai',
-    )
-
-    print(f' -> bg task after createing scenario - {job.job_id}...')
-
+    return await activate_scenario(data=ActivateScenarioSchema(thread_id=data.thread_id,
+                                                                kind=ScenarioKindEnum.COFFEE),
+                                    redis_pool=redis_pool,
+                                    admin=admin,
+                                    session=session)
 
 
 @thread_router.post("/edit_coffee_scenario_by_thread_id")
 async def edit_scenario_thread_by_thread_id(data: EditThreadFullParseSchema,
+                                            redis_pool: arq_dependency,
                                             admin: admin_dependency,
                                             session: session_dependency):
-    admin_id, is_main_admin = admin
-
-    query = (
-        select(Thread)
-        .where(
-            Thread.id == data.thread_id,
-        )
-    )
-
-    result = await execute_and_catch_db_error(session.execute(query),
-                                              session)
-    
-    thread: Thread = result.scalar_one_or_none()
-
-    if not thread:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail='Thread not found')
-
-    if not is_main_admin:
-        if thread.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
-
-    coffee_state = get_coffee_state(thread)
-
-    if data.marker == 'pause':
-        coffee_state.status = CoffeeStatusEnum.PAUSE
-        coffee_state = coffee_state.model_dump(mode="json")
-    elif data.marker == 'activate':
-        coffee_state.status = CoffeeStatusEnum.ACTIVE
-        coffee_state = coffee_state.model_dump(mode="json")
-    elif data.marker == 'complete':
-        coffee_state.status = CoffeeStatusEnum.COMPLETED
-        coffee_state = coffee_state.model_dump(mode="json")
-    elif data.marker == 'delete':
-        coffee_state = null()
-
-    thread.coffee_state = coffee_state
-
-    await execute_and_catch_db_error(session.commit(),
-                                     session,
-                                     with_rollback=True)
+    return await edit_scenario(data=EditScenarioSchema(thread_id=data.thread_id,
+                                                        kind=ScenarioKindEnum.COFFEE,
+                                                        marker=data.marker),
+                                redis_pool=redis_pool,
+                                admin=admin,
+                                session=session)

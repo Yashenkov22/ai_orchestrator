@@ -962,6 +962,30 @@ async def get_N_last_messages(message_count: int,
     return messages.scalars().all()
 
 
+async def count_text_messages_by_thread_id(thread_id: int,
+                                          session: AsyncSession) -> int:
+    """Сколько текстовых сообщений в чате — счётчик link-сценария.
+
+    Одна и та же функция используется при активации (start_message_count)
+    и при проверке порога, иначе разница между ними ничего не значит.
+    Считаются только type='text', с обеих сторон: медиа, system, reaction
+    и undefined в счёт не идут, иначе чат «дозревает» на реакциях
+    и системных уведомлениях о пропущенных звонках.
+    """
+    query = (
+        select(func.count(Message.id))
+        .where(
+            Message.thread_id == thread_id,
+            Message.type == MessageTypeEnum.TEXT,
+        )
+    )
+
+    result = await execute_and_catch_db_error(session.execute(query),
+                                              session)
+
+    return result.scalar() or 0
+
+
 async def get_account_scenario_data_by_id(account_id: int,
                                           session: AsyncSession):
     query = (

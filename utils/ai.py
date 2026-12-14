@@ -763,6 +763,15 @@ async def generate_caption_to_coffee_scenario_photo(account_info: str,
                 sub_system_prompt = 'Ты должен сгенерировать сообщение перед отправкой фотографии. На фотографии будет довольная(благодарная) девушка(ты) со стаканчиком кофе.'
             case 'home_photo':
                 sub_system_prompt = f"Ты должен сгенерировать сообщение перед отправкой фотографии. Описание к фото - {photo_description}. При генерации учитывай больше ход переписки, чем переданное описание фото"
+            case 'links':
+                sub_system_prompt = (
+                    "Ты должен сгенерировать короткое сообщение к фотографии, вместе с которым "
+                    "собеседнику будут отправлены ссылки на твои соцсети. "
+                    "ВАЖНО: не пиши в сообщении никаких ссылок, адресов, доменов, названий соцсетей "
+                    "и слов вида http, https, www, .com — ссылки будут добавлены после твоего текста "
+                    "автоматически. Твоя задача — только живая реплика, которая естественно подводит "
+                    "к тому, что ты делишься своими соцсетями"
+                )
 
     system_content += (
         "Твоя единственная задача — сгенерировать ОДНО сообщение для отправки собеседнику в Instagram Direct, "
@@ -880,6 +889,88 @@ async def like_jev_ai_request(system_prompt_kwargs: dict,
         result = ''
     
     return result.strip()
+
+
+async def ask_is_photo_requested(last_messages: str) -> bool:
+    """Просил ли собеседник фото/соцсети в последних сообщениях.
+
+    Через like_jev_ai_request (дешёвая модель, бинарный ответ): regexp
+    по ключевым словам тут не работает — просьба бывает косвенной
+    («покажи себя», «есть ещё фотки?») и на любом из языков LanguageEnum.
+    Любой неожиданный ответ модели трактуется как «не просил» (fail-closed:
+    лучше дождаться порога, чем отправить фото без повода).
+    """
+    question_kwargs = {
+        'question': (
+            'Просил ли user в переписке прислать фотографию, показать себя '
+            'или дать ссылки на соцсети/другие профили assistant? '
+            'Учитывай смысл просьбы, а не только точную формулировку: '
+            'косвенные просьбы вида «покажи себя», «есть ещё фотки?», '
+            '«где тебя найти?» тоже считаются.'
+        ),
+        'positive': 'Да, такая просьба в переписке есть и assistant её ещё не выполнила.',
+        'negative': 'Нет, такой просьбы нет либо она уже выполнена.',
+    }
+
+    try:
+        answer = await like_jev_ai_request(system_prompt_kwargs=question_kwargs,
+                                            user_prompt=last_messages)
+    except Exception as ex:
+        print(' -> error with ask_is_photo_requested:', ex)
+        return False
+
+    result = (answer or '').strip().lower()
+
+    if result not in {'positive', 'negative'}:
+        print(f' -> неожиданный ответ модели про просьбу о фото: {result!r}')
+        return False
+
+    return result == 'positive'
+
+
+async def ask_is_reply_expected(last_messages: str) -> bool:
+    """Ждёт ли собеседник обычного ответа по существу прямо сейчас.
+
+    Нужна link-сценарию: порог может совпасть с «привет» или «как дела?», и
+    фото со ссылками в ответ на них читается как автоответчик. True — сначала
+    обычное общение, сценарное сообщение подождёт.
+
+    Fail-open, в отличие от ask_is_photo_requested: любой сбой модели
+    трактуется как «ответа не ждут», то есть отправляем. Порог — это
+    инструкция оператора, и флапающий ключ не должен её тихо отменять.
+
+    Внимание: у кофе похожий вопрос работает наоборот (utils/scenarios.py,
+    шаг 2) — там неотвеченное «как дела?» это зацепка, чтобы написать про
+    усталость. Переиспользовать тот гейт нельзя, смысл сигнала обратный.
+    """
+    question_kwargs = {
+        'question': (
+            'Ждёт ли user прямо сейчас обычного ответа по существу от assistant? '
+            'Считается: приветствие без ответа, вопрос о делах или самочувствии '
+            'assistant, любой прямой вопрос user, оставшийся без ответа. '
+            'Учитывай смысл, а не точную формулировку, и только последние '
+            'сообщения переписки.'
+        ),
+        'positive': ('Да, последнее сообщение user требует обычного ответа, '
+                     'и assistant на него ещё не ответила.'),
+        'negative': ('Нет, ответа по существу от assistant сейчас не ждут: '
+                     'на вопросы уже отвечено либо их не было.'),
+    }
+
+    try:
+        answer = await like_jev_ai_request(system_prompt_kwargs=question_kwargs,
+                                           user_prompt=last_messages)
+    except Exception as ex:
+        print(' -> error with ask_is_reply_expected:', ex)
+        return False
+
+    result = (answer or '').strip().lower()
+
+    if result not in {'positive', 'negative'}:
+        print(f' -> неожиданный ответ модели про ожидание ответа: {result!r}')
+        return False
+
+    return result == 'positive'
 
 
 def _format_photos(photos: Iterable[CoffeeScenarioPhoto]) -> str:

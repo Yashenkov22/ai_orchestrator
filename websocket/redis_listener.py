@@ -75,6 +75,55 @@ async def redis_listener():
 
 
 
+# Тип события на вид сценария: старые типы оставлены, фронт на них ещё живёт.
+SCENARIO_STATE_EVENT_BY_KIND = {
+    'coffee': 'thread coffee state changed',
+    'link': 'thread link state changed',
+}
+# Единое событие: один обработчик на все сценарии, вид — в payload.
+SCENARIO_STATE_EVENT = 'thread scenario state changed'
+
+
+async def publish_scenario_state_event(redis,
+                                       *,
+                                       thread_id: int,
+                                       kind: str,
+                                       state: dict | None,
+                                       account_id: int = None,
+                                       origin_admin_id: int = None):
+    """Публикует изменение состояния сценария — старым типом и единым.
+
+    Два события на одно изменение: пока фронт не снял обработчики
+    `thread coffee state changed` / `thread link state changed`, убирать их
+    нельзя, а новый единый тип уже должен приходить. Когда старые уйдут,
+    удаляется первая публикация, а все вызовы остаются как есть.
+
+    В payload единого события состояние лежит дважды: под `state` и под
+    `<kind>_state` — фронт пишет его в своё поле без ветвления по виду.
+    """
+    kind = getattr(kind, 'value', kind)
+
+    legacy_type = SCENARIO_STATE_EVENT_BY_KIND.get(kind)
+    state_key = f'{kind}_state'
+
+    if legacy_type:
+        await publish_event(redis,
+                            type=legacy_type,
+                            payload={'thread_id': thread_id,
+                                     state_key: state},
+                            account_id=account_id,
+                            origin_admin_id=origin_admin_id)
+
+    await publish_event(redis,
+                        type=SCENARIO_STATE_EVENT,
+                        payload={'thread_id': thread_id,
+                                 'kind': kind,
+                                 'state': state,
+                                 state_key: state},
+                        account_id=account_id,
+                        origin_admin_id=origin_admin_id)
+
+
 async def publish_event(redis,
                         *,
                         type: str,
