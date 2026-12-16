@@ -999,17 +999,35 @@ async def activate_scenario(data: ActivateScenarioSchema,
                                          session,
                                          with_rollback=True)
 
-        # Фоновую задачу не ставим: messages_until_action >= 1, значит цель
-        # выше текущего счёта и прямо сейчас делать нечего.
         link_state_payload = link_state_for_api(thread,
                                                  start_message_count)
 
+        # Событие публикуется до постановки задачи, а не после, как у кофе.
+        # Задача может завершить сценарий прямо на первом прогоне (собеседник
+        # уже просил ссылки), и тогда её «completed» обгонит наш «active»:
+        # фронт показал бы активный сценарий поверх завершённого.
         await publish_scenario_state_event(redis_pool,
                                            thread_id=thread.id,
                                            kind=data.kind,
                                            state=link_state_payload,
                                            account_id=thread.account_id,
                                            origin_admin_id=admin.id)
+
+        # Порог сразу после активации недостижим (messages_until_action >= 1),
+        # поэтому задача почти всегда уйдёт в обычную генерацию — как кофе,
+        # который на первом прогоне тоже сразу пишет. Исключение одно:
+        # ask_is_photo_requested видит в переписке просьбу прислать фото или
+        # ссылки, и сценарий срабатывает досрочно, не дожидаясь порога.
+        # _job_id тот же, что у диспатчера: если сообщение придёт в ту же
+        # секунду, arq отбросит дубль и генерация не уйдёт дважды.
+        job = await redis_pool.enqueue_job(
+            'background_link_scenario',
+            thread.id,
+            _queue_name='arq:ai',
+            _job_id=f'link_scenario:{thread.id}',
+        )
+
+        print(f' -> bg task after creating link scenario - {job.job_id if job else None}...')
 
         return scenario_response(data.kind,
                                  thread.id,
