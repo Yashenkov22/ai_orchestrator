@@ -120,6 +120,28 @@ SOCIAL_LINKS_LIMIT = int(os.environ.get('SOCIAL_LINKS_LIMIT', 20))
 # Задержка между нажатиями, мс. Значение выбирается случайно в этих границах
 # один раз на строку, поэтому разные сообщения печатаются с разной скоростью.
 # Дефолты совпадают с тем, что уже было зашито в отправке обычного текста.
+# ---- потолок ответа модели ----
+# max_tokens нужен не для экономии токенов, а для брони: OpenRouter резервирует
+# под каждый запрос входные токены плюс столько выходных, сколько разрешает
+# max_tokens. Не задан — резервируется полная выходная ёмкость модели, и на
+# 20 параллельных задачах бюджет in-flight запросов упирается в потолок при
+# живом балансе (402 in_flight_budget_exhausted).
+#
+# Значения — потолок, а не цель: модель не обязана его выбирать. Если ответ
+# упрётся в лимит, в логе появится предупреждение об обрезке — тогда поднимайте
+# соответствующую переменную, а не убирайте её.
+#
+# Осторожно с reasoning-моделями в Thread.ai_model (qwen3, glm): у них в
+# max_tokens входят ещё и рассуждения, поэтому потолок ответа в директ им мал.
+AI_MAX_TOKENS_GATE = int(os.environ.get('AI_MAX_TOKENS_GATE', 50))
+AI_MAX_TOKENS_PHOTO_CHOICE = int(os.environ.get('AI_MAX_TOKENS_PHOTO_CHOICE', 50))
+AI_MAX_TOKENS_CAPTION = int(os.environ.get('AI_MAX_TOKENS_CAPTION', 300))
+AI_MAX_TOKENS_REPLY = int(os.environ.get('AI_MAX_TOKENS_REPLY', 800))
+AI_MAX_TOKENS_TRANSLATE = int(os.environ.get('AI_MAX_TOKENS_TRANSLATE', 2000))
+AI_MAX_TOKENS_CONTEXT = int(os.environ.get('AI_MAX_TOKENS_CONTEXT', 2000))
+AI_MAX_TOKENS_PROFILE = int(os.environ.get('AI_MAX_TOKENS_PROFILE', 1500))
+AI_MAX_TOKENS_VISION = int(os.environ.get('AI_MAX_TOKENS_VISION', 1000))
+
 TYPING_DELAY_MIN_MS = float(os.environ.get('TYPING_DELAY_MIN_MS', 30))
 TYPING_DELAY_MAX_MS = float(os.environ.get('TYPING_DELAY_MAX_MS', 90))
 

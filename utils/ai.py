@@ -13,7 +13,11 @@ from .enums import AIModelEnum
 
 from .base import PREFIX_SYSTEM_PROMPT, get_local_time_info
 
-from config import AI_API_TOKEN, DEEPSEEK_API_TOKEN, AI_ORCA_API_TOKEN
+from config import (AI_API_TOKEN, DEEPSEEK_API_TOKEN, AI_ORCA_API_TOKEN,
+                    AI_MAX_TOKENS_CAPTION, AI_MAX_TOKENS_CONTEXT,
+                    AI_MAX_TOKENS_GATE, AI_MAX_TOKENS_PHOTO_CHOICE,
+                    AI_MAX_TOKENS_PROFILE, AI_MAX_TOKENS_REPLY,
+                    AI_MAX_TOKENS_TRANSLATE, AI_MAX_TOKENS_VISION)
 
 
 
@@ -35,6 +39,21 @@ orcarouter_client = AsyncOpenAI(
     api_key=AI_ORCA_API_TOKEN,
     base_url="https://api.orcarouter.ai/v1"
 )
+
+
+def _warn_if_truncated(response, where: str) -> None:
+    """Громкий лог, если ответ упёрся в max_tokens.
+
+    Без этой проверки слишком тесный лимит виден только по странному ответу:
+    оборванная на полуслове реплика уходит собеседнику, а битый JSON молча
+    превращается в None. finish_reason == 'length' — единственный честный
+    признак, что обрезал лимит, а не модель закончила мысль.
+    """
+    choice = response.choices[0] if getattr(response, 'choices', None) else None
+
+    if choice is not None and getattr(choice, 'finish_reason', None) == 'length':
+        print(f' ! ответ модели обрезан по max_tokens ({where}) —'
+              f' лимит мал, поднимите переменную окружения для этого вызова')
 
 
 async def generate_thread_context(thread_context: str | None,
@@ -109,7 +128,9 @@ async def generate_thread_context(thread_context: str | None,
             }
         ],
         timeout=60.0,
+        max_tokens=AI_MAX_TOKENS_CONTEXT,
     )
+    _warn_if_truncated(response, 'выжимка переписки')
 
     if response.choices:
         result = response.choices[0].message.content
@@ -159,7 +180,9 @@ async def ai_translate_message(text: str):
                 }
             ],
             timeout=30.0,
+            max_tokens=AI_MAX_TOKENS_TRANSLATE,
         )
+        _warn_if_truncated(response, 'перевод сообщения')
         result = response.choices[0].message.content
         print(f'модель - {AIModelEnum.DEEPSEEK_LATEST}')
         print(f'исходный текст - {text}')
@@ -220,7 +243,9 @@ async def ai_translate_user_information(text: str):
                 }
             ],
             timeout=150.0,
+            max_tokens=AI_MAX_TOKENS_TRANSLATE,
         )
+        _warn_if_truncated(response, 'перевод анкеты')
         result = response.choices[0].message.content
         print('ответ нейронки', result, type(result))
 
@@ -375,7 +400,9 @@ async def generate_new_message_to_thread(account_info: str,
         messages=_messages,
         timeout=30.0,
         temperature=ai_temperature,
+        max_tokens=AI_MAX_TOKENS_REPLY,
     )
+    _warn_if_truncated(response, 'ответ в директ')
 
     # print('WHOLE PROMPT', _messages)
     # with open(
@@ -459,7 +486,9 @@ async def generate_how_are_you_message_to_thread(account_info: str,
         messages=_messages,
         timeout=30.0,
         temperature=ai_temperature,
+        max_tokens=AI_MAX_TOKENS_REPLY,
     )
+    _warn_if_truncated(response, 'как дела')
 
     if response.choices:
         result = response.choices[0].message.content
@@ -570,7 +599,9 @@ async def ai_extract_user_info(text: str, existing_info: dict | None = None) -> 
         ],
         response_format={"type": "json_object"},
         timeout=120.0,
+        max_tokens=AI_MAX_TOKENS_PROFILE,
     )
+    _warn_if_truncated(response, 'разбор анкеты')
 
     raw = response.choices[0].message.content if response.choices else '{}'
     # print('ответ нейронки (профиль)', raw)
@@ -625,7 +656,9 @@ async def ai_test_photo(photo_url: str):
                     }
             ],
             timeout=120.0,
+            max_tokens=AI_MAX_TOKENS_VISION,
         )
+        _warn_if_truncated(response, 'описание фото')
         result = response.choices[0].message.content
         print('ответ нейронки', result, type(result))
 
@@ -714,7 +747,9 @@ async def generate_new_message_to_thread_coffee_scenario(account_info: str,
         messages=_messages,
         timeout=30.0,
         temperature=ai_temperature,
+        max_tokens=AI_MAX_TOKENS_REPLY,
     )
+    _warn_if_truncated(response, 'ответ в кофе-сценарии')
 
     if response.choices:
         result = response.choices[0].message.content
@@ -827,7 +862,9 @@ async def generate_caption_to_coffee_scenario_photo(account_info: str,
         model=model,
         messages=_messages,
         timeout=30.0,
+        max_tokens=AI_MAX_TOKENS_CAPTION,
     )
+    _warn_if_truncated(response, 'подпись к фото')
 
     if response.choices:
         result = response.choices[0].message.content
@@ -892,7 +929,9 @@ async def like_jev_ai_request(system_prompt_kwargs: dict,
         messages=_messages,
         temperature=0,
         timeout=100.0,
+        max_tokens=AI_MAX_TOKENS_GATE,
     )
+    _warn_if_truncated(response, 'гейт')
     if response.choices:
         result = response.choices[0].message.content
         print('ответ нейронки(маршрутизатор сценария)',result)
@@ -1112,7 +1151,9 @@ async def select_photo_for_thread(
             ],
             timeout=30.0,
             temperature=0.1,  # Для выбора нужна стабильность, а не разнообразие.
+            max_tokens=AI_MAX_TOKENS_PHOTO_CHOICE,
         )
+        _warn_if_truncated(response, 'выбор фото')
     except Exception as exc:
         # Ошибка выбора фото не должна мешать основному ответу в диалоге.
         print(f"ошибка выбора фото: {exc!r}")

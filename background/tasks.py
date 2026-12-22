@@ -11,7 +11,7 @@ from arq import Retry
 
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, and_, text, func
+from sqlalchemy import select, and_, or_, text, func
 
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import contains_eager, joinedload
@@ -37,7 +37,8 @@ from utils.scenarios import (do_current_step_coffee_scenario, do_link_scenario_s
                              generate_home_photo_answer,
                              normalize_social_links, route_jev_coffee_scenario, coffee_scenario)
 from utils.schemas import CoffeeLogStepSchema, CoffeeStateSchema, GeneratedAnswerSchema, LinkStateSchema
-from utils.tasks import (answer_to_comment_under_post_and_to_dm, get_coffee_state, get_link_state,
+from utils.tasks import (answer_to_comment_under_post_and_to_dm, get_active_scenario,
+                         get_coffee_state, get_link_state,
                          get_raw_messages_log_and_new_last_message_id, link_scenario_is_ready,
                          need_run_coffee_scenario, parse_comment_notifications_playwright, parse_thread_playwright,
                          playwright_send_message,
@@ -164,7 +165,18 @@ async def start_polling_request_messages_for_accounts(cxt):
 
 
 async def start_task_for_check_unaswer_coffee_threads(cxt):
-    print('TASK FOR CHECK UNASWER COFFEE STATE THREADS FROM ARQ ✅')
+    """Раз в 10 минут: кто остался без ответа — тому «как дела».
+
+    Имя историческое: задача давно не только про кофе, она проходит по чатам
+    с любым активным сценарием — и coffee, и link. Переименовать нельзя
+    дёшево: id джоба лежит в постоянном сторе APScheduler
+    (auth/endpoints.py:98) и в ручке ручного запуска.
+
+    Сам ответ генерирует background_how_are_you_generation — обычное
+    текстовое сообщение, состояние сценария оно не трогает, поэтому для
+    ссылок подходит без изменений: порог не сдвигается, фото не выбирается.
+    """
+    print('TASK FOR CHECK UNASWER SCENARIO THREADS FROM ARQ ✅')
 
     last_message_subquery = (
         select(
@@ -176,12 +188,19 @@ async def start_task_for_check_unaswer_coffee_threads(cxt):
         .subquery()
     )
 
+    # Оба сценария разом: ни один из них сам не следит за тишиной в чате,
+    # а «как дела» от вида сценария не зависит — это обычное текстовое
+    # сообщение, никакого состояния оно не трогает.
     query = (
         select(Thread, Message)
         .join(Thread.account)  # INNER JOIN: треды без аккаунта отсекутся
         .where(
-            Thread.coffee_state.is_not(None),
-            Thread.coffee_state != text("'null'::jsonb"),
+            or_(
+                and_(Thread.coffee_state.is_not(None),
+                     Thread.coffee_state != text("'null'::jsonb")),
+                and_(Thread.link_state.is_not(None),
+                     Thread.link_state != text("'null'::jsonb")),
+            ),
             Account.is_active.is_(True),
         )
         .outerjoin(
@@ -209,21 +228,44 @@ async def start_task_for_check_unaswer_coffee_threads(cxt):
         thread: Thread
         last_message: Message
 
-        coffee_state = get_coffee_state(thread)
+        if last_message is None:
+            # outerjoin: у чата нет ни одного approved-сообщения. Раньше сюда
+            # попадали только кофейные чаты и падали на last_message.sender —
+            # а падение внутри цикла снимает проверку со всех оставшихся чатов,
+            # не только с этого.
+            print(f' -> в чате {thread.id} нет отправленных сообщений, пропускаем')
+            continue
 
-        if coffee_state.status == CoffeeStatusEnum.ACTIVE:
-            threshold = datetime.now(timezone.utc) - timedelta(minutes=10)
-            if last_message.sender == 'user' and last_message.created_at < threshold:
-                job = await _redis_pool.enqueue_job(
-                    'background_how_are_you_generation',
-                    thread.id,
-                    _queue_name='arq:ai',
-                )
-                print(f'THREAD JOB FOR CHECK UNANSWER  FOR THREAD {thread.id} RUNNING...',)
-            else:
-                print(f' -> последнее сообщение не от юзера или новее {last_message.created_at}  {last_message.id}!')
+        # Вид сценария резолвится общей функцией, а не чтением одного поля:
+        # она же отсекает битые данные, где чат занят сразу двумя сценариями.
+        active_scenario = get_active_scenario(thread)
+
+        if active_scenario == ScenarioKindEnum.COFFEE:
+            status = get_coffee_state(thread).status
+            is_active = status == CoffeeStatusEnum.ACTIVE
+        elif active_scenario == ScenarioKindEnum.LINK:
+            status = get_link_state(thread).status
+            is_active = status == LinkStatusEnum.ACTIVE
         else:
-            print(f' -> сценарий не активен в чате {thread.id} - status {coffee_state.status} !')
+            print(f' -> в чате {thread.id} нет занимающего сценария, пропускаем')
+            continue
+
+        if not is_active:
+            print(f' -> сценарий {active_scenario} не активен в чате {thread.id} - status {status} !')
+            continue
+
+        threshold = datetime.now(timezone.utc) - timedelta(minutes=10)
+
+        if last_message.sender == 'user' and last_message.created_at < threshold:
+            job = await _redis_pool.enqueue_job(
+                'background_how_are_you_generation',
+                thread.id,
+                _queue_name='arq:ai',
+            )
+            print(f'THREAD JOB FOR CHECK UNANSWER ({active_scenario}) FOR THREAD '
+                  f'{thread.id} RUNNING... - {job.job_id if job else None}')
+        else:
+            print(f' -> последнее сообщение не от юзера или новее {last_message.created_at}  {last_message.id}!')
 
 
 async def parse_account(cxt,
