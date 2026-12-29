@@ -51,7 +51,7 @@ from .schemas import (RegisterUserSchema,
                       SendMessageSchema,
                       SecretShcema)
 
-from config import SECRET_API, ID_LIST_FOR_PERMISSION
+from config import SECRET_API
 
 
 auth_router = APIRouter(prefix='/auth',
@@ -68,12 +68,12 @@ async def test_arq(admin: admin_dependency,
     #                               _queue_name='arq:polling',
     #                               _job_id='polling_accounts_task')
 
-    func_name = 'start_polling_for_accounts'
+    func_name = 'start_polling_for_facebook_accounts'
 
     job = scheduler.add_job(background_task_wrapper,
                             trigger='interval',
                             minutes=1,
-                            id='start_polling_for_accounts',
+                            id='start_polling_for_facebook_accounts',
                             jobstore='sqlalchemy',
                             coalesce=True,
                             args=(func_name, ),
@@ -220,9 +220,8 @@ async def send_message_to_user(data: SendMessageSchema,
                                session: session_dependency):
     admin_id, is_main_admin = admin
 
-    if not is_main_admin:
-        if data.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(data.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
     check_account = await get_account_by_id(data.account_id,
                                             session,
@@ -289,6 +288,11 @@ async def get_current_admin_info(admin: admin_dependency):
         'scopes': sorted(admin.scopes),
         'features': features_for_scopes(admin.scopes,
                                         admin.is_superadmin),
+        # null у суперадмина — ограничений нет. Пустой список — это другое:
+        # брендов не выдано, и человек не увидит ничего. Фильтровать по нему
+        # фронту не нужно, списковые ручки уже отдают только доступное.
+        'brand_ids': (None if admin.brand_ids is None
+                      else sorted(admin.brand_ids)),
     }
 
 

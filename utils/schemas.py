@@ -13,7 +13,7 @@ from pydantic.alias_generators import to_camel
 from utils.enums import (CoffeeStatusEnum, MessageStatusEnum, MessageTypeEnum, ThreadColorEnum,
                          AIModelEnum, LanguageEnum, ScenarioEvaluationType, CoffeeStepLogSchema,
                          LinkStatusEnum, LinkTriggerEnum, ScenarioKindEnum,
-                         ScenarioPhotoPurposeEnum)
+                         ScenarioPhotoPurposeEnum, PlatformEnum)
 
 from config import LINK_MESSAGES_UNTIL_ACTION_LIMIT, SOCIAL_LINKS_LIMIT
 
@@ -248,15 +248,14 @@ class DetailSocialMediaLinksSchema(BaseModel):
     social_media_links: list[str] = Field(default_factory=list)
 
 
-class EditSocialMediaLinksSchema(BaseModel):
-    """Тело ручки правки Account.social_media_links.
+class SocialMediaLinksBody(BaseModel):
+    """Общая часть тел правки ссылок: сам список и его проверка.
 
     Список ссылок без названий соцсетей: порядок элементов — это порядок строк
     в сообщении, и ARRAY его сохраняет (JSONB бы отсортировал ключи).
     Валидатор заодно нормализует список: обрезает пробелы, выкидывает пустые
     строки и повторы — одна и та же ссылка дважды в директе выглядит ошибкой.
     """
-    account_id: int
     social_media_links: list[str] = Field(default_factory=list,
                                           max_length=SOCIAL_LINKS_LIMIT)
 
@@ -283,6 +282,130 @@ class EditSocialMediaLinksSchema(BaseModel):
         return self
 
 
+class EditSocialMediaLinksSchema(SocialMediaLinksBody):
+    """Тело старой ручки правки ссылок, по ящику.
+
+    Остаётся на переходный период: фронт шлёт account_id, бэкенд сам находит
+    бренд. Уйдёт вместе с переездом редактора на карточку бренда.
+    """
+    account_id: int
+
+
+class EditBrandSocialMediaLinksSchema(SocialMediaLinksBody):
+    """Тело PATCH /brand/set_social_media_links."""
+    brand_id: int
+
+
+class DetailBrandSocialMediaLinksSchema(BaseModel):
+    """Ответ ручек чтения и правки ссылок бренда.
+
+    Одна схема на GET и PATCH: фронт разбирает оба ответа одним кодом.
+    """
+    brand_id: int
+    social_media_links: list[str] = Field(default_factory=list)
+
+
+class CreateBrandSchema(BaseModel):
+    """Тело POST /brand/create."""
+    name: str = Field(min_length=1, max_length=255)
+
+
+class PatchBrandActiveStatusSchema(BaseModel):
+    """Тело PATCH /brand/update_active_status — рубильник на весь бренд.
+
+    Собственные is_active ящиков не трогаются: выключенные точечно должны
+    остаться выключенными и после обратного включения бренда.
+    """
+    brand_id: int
+    is_active: bool
+
+
+class SetBrandAdminsSchema(BaseModel):
+    """Тело PATCH /brand/set_admins — кому выдан бренд.
+
+    Передаётся полный список, а не дельта: так проще и не накапливается
+    рассогласование между тем, что показывает фронт, и тем, что в БД.
+    Пустой список = отозвать у всех.
+    """
+    brand_id: int
+    admin_ids: list[int] = Field(default_factory=list)
+
+
+class PatchBrandInformationSchema(BaseModel):
+    brand_id: int
+    information: str
+
+
+class PatchBrandUtcZoneSchema(BaseModel):
+    brand_id: int
+    utc: str
+
+
+class CreateBrandCoffeePhotoSchema(BaseModel):
+    """Тело POST /brand/create_coffee_scenario_photo."""
+    brand_id: int
+    media_url: str
+    # 'links' — фото для link-сценария: таблица фото общая для сценариев
+    purpose: Literal['before', 'after', 'links']
+    name: str | None = Field(default=None)
+    description: str | None = Field(default=None)
+
+
+class CreateBrandCoffeeHomePhotoSchema(BaseModel):
+    """Тело POST /brand/create_coffee_home_photo."""
+    brand_id: int
+    media_url: str
+    purpose: Literal['home_photo']
+    name: str | None = Field(default=None)
+    description: str | None = Field(default=None)
+
+
+class BrandAccountSchema(BaseModel):
+    """Ящик внутри карточки бренда в списке."""
+    id: int
+    platform: str
+    username: str
+    view_name: str | None = Field(default=None)
+    is_active: bool
+    # is_active ящика И is_active бренда: состояние «работает или молчит».
+    effective_active: bool
+    has_error: bool
+    thread_count: int
+    has_unread: bool
+
+
+class BrandListItemSchema(BaseModel):
+    """Элемент GET /brand/list.
+
+    Ящики вложены, чтобы дерево «бренд → ящики» рисовалось одним запросом.
+    """
+    id: int
+    name: str
+    is_active: bool
+    account_count: int
+    thread_count: int
+    has_unread: bool
+    accounts: list[BrandAccountSchema] = Field(default_factory=list)
+
+
+class DetailBrandSchema(BaseModel):
+    """Ответ GET /brand/{brand_id} — всё, что правится на карточке бренда."""
+    id: int
+    name: str
+    is_active: bool
+    information: str | None = Field(default=None)
+    # Словарь из одного ключа, как в GET /account/{account_id}: редактор
+    # часового пояса разбирает оба ответа одним кодом.
+    utc: dict | None = Field(default=None)
+    social_media_links: list[str] = Field(default_factory=list)
+    ai_model_id: int | None = Field(default=None)
+    created_at: datetime | None = Field(default=None)
+    account_count: int
+    # Кому бренд выдан — чтобы диалог выдачи доступов открывался заполненным.
+    # Суперадминов здесь нет: у них права на всё и без записи.
+    admin_ids: list[int] = Field(default_factory=list)
+
+
 class DetailMessageSchema(BaseMessageSchema):
     id: int
     chat_id: int
@@ -297,8 +420,15 @@ class DetailMessageSchema(BaseMessageSchema):
 
 
 class CreateAccountSchema(BaseModel):
+    """Тело POST /account/create.
+
+    brand_id обязателен: ящик без бренда завести нельзя, персона и
+    фотобиблиотека лежат на бренде. platform выбирает драйвер.
+    """
     username: str
     password: str
+    brand_id: int
+    platform: PlatformEnum = Field(default=PlatformEnum.INSTAGRAM)
 
 
 
@@ -348,6 +478,14 @@ class NewAccountSchema(BaseModel):
     information: str | None = Field(default=None)
     folder_id: str | None
     profile_id: str | None
+    brand_id: int
+    brand_name: str
+    platform: str
+    brand_is_active: bool
+    # is_active ящика И is_active бренда. Считается на бэкенде, чтобы фронт
+    # не расходился с поллингом: тумблер рисуется по is_active, а состояние
+    # «работает или молчит» — по этому полю.
+    effective_active: bool
 
 
 class PatchAccountSchema(BaseModel):
@@ -396,6 +534,9 @@ class ThreadSchema(BaseModel):
     id: int
     account_id: int | None
     account_name: str
+    # Площадка чата: 'instagram' | 'facebook'. Берётся с самого треда, а не
+    # с ящика — тред может ящик пережить (account_id nullable).
+    platform_type: str
     user_name: str
     has_unread: bool
     last_activity: str
@@ -504,6 +645,39 @@ class UpdateProfileDataSchema(BaseModel):
     account_id: int
     folder_id: str
     profile_id: str
+
+
+class ProfileHolderSchema(BaseModel):
+    """Ящик, который уже сидит на профиле."""
+    id: int
+    username: str
+    view_name: str | None = Field(default=None)
+    platform: str
+
+
+class BrandProfileSchema(BaseModel):
+    """Профиль, уже привязанный к соседнему ящику того же бренда."""
+    folder_id: str
+    profile_id: str
+    accounts: list[ProfileHolderSchema]
+    # Профиль, на котором выбранный ящик уже сидит. Подсаживать некуда, но
+    # показать его надо: оператор должен видеть, с кем ящик делит браузер.
+    is_current: bool = Field(default=False)
+    # Можно ли подсадить сюда выбранный ящик. false — когда на профиле уже
+    # сидит ящик той же площадки (в одном браузерном профиле два инстаграма
+    # не уживутся, вторая сессия выбьет первую) или когда это и есть текущий
+    # профиль ящика.
+    can_share: bool
+    reason: str | None = Field(default=None)
+
+
+class BrandProfilesSchema(BaseModel):
+    account_id: int
+    brand_id: int
+    platform: str
+    # Текущий профиль самого ящика, если привязан.
+    current: dict | None = Field(default=None)
+    profiles: list[BrandProfileSchema]
 # class DetailThreadSchema(BaseModel):
 #     thread_name: str
 #     message_count: int

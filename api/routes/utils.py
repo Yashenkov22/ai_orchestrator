@@ -431,10 +431,15 @@ async def add_coffee_scenario_photo(data: CoffeeScenarioPhotoSchema,
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail='Account not found by given account_id')
     # CoffeeScenarioPhoto
+    # ВНИМАНИЕ: ручка сломана и до переезда на бренды — колонки photo_url у
+    # CoffeeScenarioPhoto нет (есть media_url), так что конструктор падает.
+    # Здесь поправлен только владелец фото: оно принадлежит бренду. Рабочие
+    # ручки загрузки — /account/create_coffee_scenario_photo и
+    # /account/create_coffee_home_photo.
     insert_data = {
         'purpose': data.purpose,
         'photo_url': data.photo.get('media_url'),
-        'account_id': data.account_id,
+        'brand_id': account.brand_id,
     }
 
     new_coffee_photo = CoffeeScenarioPhoto(**insert_data)
@@ -449,7 +454,7 @@ async def add_coffee_scenario_photo(data: CoffeeScenarioPhotoSchema,
         'id': new_coffee_photo.id,
         'purpose': new_coffee_photo.purpose,
         'photo_url': new_coffee_photo.photo_url,
-        'account_id': new_coffee_photo.account_id,
+        'brand_id': new_coffee_photo.brand_id,
     }
 
 

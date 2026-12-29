@@ -16,7 +16,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from arq import ArqRedis
 
-from db.base import Account, Admin, CommentNotification, Message, Thread, InstaUser, Attachment, CoffeeScenarioPhoto
+from db.base import (Account, Admin, Brand, CommentNotification, Message,
+                     Thread, InstaUser, Attachment, CoffeeScenarioPhoto)
 
 # from utils.ai import (ai_extract_user_info,
 #                       generate_thread_context,
@@ -24,7 +25,8 @@ from db.base import Account, Admin, CommentNotification, Message, Thread, InstaU
 #                       ai_translate_message)
 # from utils.base import RATIO_LEN_LIMIT, RATIO_LIMIT, generate_valid_media_url, moscow_tz, russian_ratio, try_translate_text, get_raw_messages_log_and_new_last_message_id, try_update_thread_memory
 from utils.exc import DB_ERROR_EXCEPTION, ChatNotFound, NotAccessToChat
-from utils.enums import MessageStatusEnum, ThreadColorEnum, AIModelEnum, MessageTypeEnum
+from utils.enums import (MessageStatusEnum, ThreadColorEnum, AIModelEnum,
+                         MessageTypeEnum, PlatformEnum)
 # from utils.tasks import get_raw_messages_log_and_new_last_message_id, try_update_thread_memory
 # from websocket.redis_listener import publish_event
 # from websocket.base import manager
@@ -139,7 +141,14 @@ async def get_admin_by_id(_id: str,
 
 
 async def get_account_by_username(username: str,
-                                   _session: AsyncSession) -> Account | None:
+                                   _session: AsyncSession,
+                                   platform: str | None = None) -> Account | None:
+    """Ящик по нику. Ник уникален в пределах площадки, не глобально.
+
+    Без platform функция вернёт ошибку, если один и тот же ник заведён и в
+    инстаграме, и в фейсбуке (scalar_one_or_none на двух строках падает).
+    Поэтому проверка занятости ника всегда зовёт её с площадкой.
+    """
 
     query = select(Account)
 
@@ -147,6 +156,9 @@ async def get_account_by_username(username: str,
         .where(
             Account.username == username
         )
+
+    if platform is not None:
+        query = query.where(Account.platform == platform)
     # try:
     #     res = await _session.execute(query)
     #     user = res.scalar_one_or_none()
@@ -396,8 +408,17 @@ async def get_thread_by_id(thread_id: int,
 
 
 async def check_insta_user(user_id: str,
-                           session: AsyncSession):
-    # user_id = insta_user.get('id')
+                           session: AsyncSession,
+                           platform: str | None = None):
+    """Собеседник по его идентификатору на площадке.
+
+    Уникальность в таблице стоит на паре (platform, insta_id), а не на одном
+    insta_id: идентификаторы инстаграма и фейсбука лежат в одной колонке и
+    в принципе могут совпасть. Поэтому без platform функция рискует найти
+    собеседника с другой площадки, а при совпадении — упасть на
+    scalar_one_or_none(). Платформу передавать всегда, когда она известна;
+    умолчание оставлено только ради старых вызовов.
+    """
 
     check_user_query = (
         select(
@@ -408,9 +429,12 @@ async def check_insta_user(user_id: str,
         )
     )
 
+    if platform is not None:
+        check_user_query = check_user_query.where(InstaUser.platform == platform)
+
     res = await execute_and_catch_db_error(session.execute(check_user_query),
                                            session)
-    
+
     user = res.scalar_one_or_none()
 
     return user
@@ -418,9 +442,24 @@ async def check_insta_user(user_id: str,
 
 async def try_add_insta_user(insta_user: dict,
                              session: AsyncSession):
+    """Заводит собеседника.
+
+    `platform` обязателен по смыслу, хотя формально у колонки есть умолчание:
+    без него фейсбучный собеседник записался бы инстаграмным и перестал
+    находиться поиском по своей площадке.
+
+    `insta_id` может быть неизвестен. В фейсбуке идентификатор собеседника
+    виден только в его сообщениях (`data-message-id`), а строка списка чатов
+    его не содержит — поэтому тред заводится раньше, чем становится известен
+    id, и колонка дописывается позже. NULL здесь осмысленный, и `str(None)`
+    вместо него был бы ложью, которая ещё и найдётся поиском.
+    """
+    raw_insta_id = (insta_user.get('interop_messaging_user_fbid')
+                    or insta_user.get('insta_id'))
 
     insert_data = {
-        'insta_id': str(insta_user.get('interop_messaging_user_fbid')),
+        'platform': insta_user.get('platform') or PlatformEnum.INSTAGRAM.value,
+        'insta_id': str(raw_insta_id) if raw_insta_id is not None else None,
         'username': insta_user.get('username'),
         'full_name': insta_user.get('full_name'),
         'photo_url': insta_user.get('photo_url'),
@@ -445,6 +484,28 @@ async def try_add_insta_user(insta_user: dict,
                                      with_rollback=True)
     
     return new_user
+
+
+async def get_thread_message_ids(thread_id: int,
+                                 session: AsyncSession) -> set[str]:
+    """Идентификаторы сообщений треда, какими их присвоила площадка.
+
+    Нужно фейсбуку. Инстаграм отсекает уже виденное по времени: список
+    сообщений приходит хвостом, и разбор прекращается, дойдя до
+    timestamp_last_seen_message. В фейсбуке разметка отдаёт всю видимую
+    переписку целиком и каждый раз заново, так что отсекать приходится
+    поимённо.
+    """
+    query = (
+        select(Message.message_id)
+        .where(Message.thread_id == thread_id,
+               Message.message_id.isnot(None))
+    )
+
+    res = await execute_and_catch_db_error(session.execute(query),
+                                           session)
+
+    return set(res.scalars().all())
 
 
 async def check_thread_in_db(thread_id: str,
@@ -484,9 +545,29 @@ async def get_all_threads_by_account(account_id: int,
 
 async def try_add_new_thread(thread_data: dict,
                              session: AsyncSession):
+    """Создаёт тред.
+
+    `platform_type` берётся из thread_data, а если его там нет — у ящика
+    треда. Колонка NOT NULL, и забыть её при добавлении нового места
+    создания тредов нельзя: пусть лучше лишний мелкий SELECT, чем падение
+    на вставке.
+    """
+    platform_type = thread_data.get('platform_type')
+
+    if not platform_type and thread_data.get('account_id'):
+        platform_type = (await execute_and_catch_db_error(
+            session.execute(
+                select(Account.platform)
+                .where(Account.id == thread_data['account_id'])
+            ),
+            session
+        )).scalar_one_or_none()
 
     insert_data = {
+        'platform_type': platform_type or PlatformEnum.INSTAGRAM.value,
         'thread_id': thread_data.get('thread_id'),
+        # Только фейсбучный путь его передаёт, у инстаграмных тредов None.
+        'last_preview': thread_data.get('last_preview'),
         'timestamp_last_seen_message': thread_data.get('timestamp_last_seen_message'),
         # 'last_message_id': '',
         'context': '',
@@ -986,12 +1067,41 @@ async def count_text_messages_by_thread_id(thread_id: int,
     return result.scalar() or 0
 
 
+def active_accounts_query():
+    """SELECT ящиков, которые действительно работают.
+
+    Ящик работает, когда включены оба флага: свой и брендовый. Каскадом
+    бренд ящики не гасит — выключенные точечно должны остаться выключенными
+    после обратного включения бренда, — поэтому «и» считается здесь.
+
+    Вынесено в хелпер не ради трёх строк: фильтров по is_active в проекте
+    четыре, и пятый когда-нибудь добавят, забыв про бренд.
+    """
+    return (
+        select(Account)
+        .join(Brand,
+              Brand.id == Account.brand_id)
+        .where(
+            Account.is_active.is_(True),
+            Brand.is_active.is_(True),
+        )
+    )
+
+
 async def get_account_scenario_data_by_id(account_id: int,
                                           session: AsyncSession):
+    """Фото сценариев, доступные этому ящику.
+
+    Фото принадлежат бренду, а не ящику: одна библиотека на все площадки
+    персоны. Параметром осталась всё же id ящика — у всех вызывающих на руках
+    thread.account_id, и заставлять их отдельно доставать бренд незачем.
+    """
     query = (
         select(CoffeeScenarioPhoto)\
+        .join(Account,
+              Account.brand_id == CoffeeScenarioPhoto.brand_id)
         .where(
-            CoffeeScenarioPhoto.account_id == account_id,
+            Account.id == account_id,
         )
     )
     

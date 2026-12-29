@@ -17,8 +17,9 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import contains_eager, joinedload
 
 from config import ADMIN_URL, GENERATE_PHOTO_CAPTION, LINK_MAX_POSTPONES
-from db.base import Account, Attachment, Thread, Message
-from db.queries import (count_text_messages_by_thread_id,
+from db.base import Account, Attachment, Brand, Thread, Message
+from db.queries import (active_accounts_query,
+                        count_text_messages_by_thread_id,
                         execute_and_catch_db_error, get_N_last_messages, get_account_scenario_data_by_id, get_all_message_count, get_comment_notification_by_id,
                         get_message_by_id,
                         get_account_by_id, get_message_slice,
@@ -50,7 +51,12 @@ from utils.ai import (ai_translate_message, ai_translate_user_information, ask_i
                       generate_new_message_to_thread)
 from utils.enums import (CoffeeStatusEnum, CoffeeStepLogSchema, MessageStatusEnum, MessageTypeEnum,
                          LinkStatusEnum, LinkTriggerEnum, LINK_TERMINAL_STATUSES,
+                         PlatformEnum,
                          ScenarioKindEnum, ScenarioPhotoPurposeEnum)
+
+from utils.facebook import (parse_facebook_account,
+                           parse_facebook_thread,
+                           send_facebook_message)
 
 from websocket.redis_listener import publish_event, publish_scenario_state_event
 
@@ -62,106 +68,131 @@ from .base import (acquire_task_lock,
 
 
 
+def polling_lock_key(account_id: int,
+                     is_request: bool = False) -> str:
+    """Ключ лока опроса ящика.
+
+    Лок ставит периодическая задача, а снимает parse_account в своём finally,
+    поэтому формула обязана быть одна на оба места: разойдутся — лок повиснет
+    до истечения TTL, и ящик выпадет из опроса молча.
+
+    От площадки ключ намеренно не зависит. Наборы ящиков у инстаграмной и
+    фейсбучной задач не пересекаются (фильтр по platform), так что общее
+    пространство имён коллизий не даёт; а отдельная формула для фейсбука
+    развела бы постановку и снятие — parse_account снимал бы не тот ключ.
+    """
+    prefix = 'lock:polling_request_account' if is_request\
+        else 'lock:polling_account'
+
+    return f'{prefix}:{account_id}'
+
+
+async def _enqueue_polling_jobs(cxt,
+                                platform: str,
+                                is_request: bool = False):
+    """Общее тело периодических задач опроса.
+
+    Выборка ящиков площадки и постановка parse_account на каждый. Три задачи
+    (инстаграм, фейсбук, папка запросов) различаются ровно двумя значениями,
+    и оба — аргументы этой функции. Копии цикла сознательно не держим:
+    брендовый фильтр и работа с локом должны чиниться в одном месте.
+
+    Площадка берётся точным равенством, а не «всё, кроме фейсбука»: третья
+    площадка без своей задачи тогда просто не опрашивается — вместо того,
+    чтобы молча уехать в инстаграмный разбор.
+    """
+    # Брендовый рубильник учитывается внутри хелпера: он отдаёт только
+    # ящики, у которых включены оба флага — свой и бренда.
+    query = (
+        active_accounts_query()
+        .where(
+            Account.platform == platform,
+            Account.folder_id.isnot(None),
+            Account.profile_id.isnot(None),
+        )
+    )
+
+    sessionmaker = cxt['sessionmaker']
+
+    async with sessionmaker() as _session:
+        _session: AsyncSession
+        result = await execute_and_catch_db_error(_session.execute(query),
+                                                  _session)
+        accounts: list[Account] = result.scalars().all()
+
+    _redis_pool = get_redis_pool()
+
+    for account in accounts:
+        folder_id = account.folder_id
+        profile_id = account.profile_id
+
+        if folder_id and profile_id:
+
+            _key = polling_lock_key(account.id,
+                                    is_request)
+            task_lock = acquire_task_lock(_key)
+
+            if not task_lock:
+                continue
+
+            job = await _redis_pool.enqueue_job(
+                'parse_account',
+                account.id,
+                folder_id,
+                profile_id,
+                task_lock,
+                is_request,
+                _job_id=_key,
+                _queue_name='arq:polling',
+            )
+
+            print('ACCOUNT PARSE JOB RUNNING...', job)
+
+
 async def start_polling_for_accounts(cxt):
-        print('TASK FROM ARQ ✅')
-        query = (
-              select(Account)\
-              .where(
-                  and_(
-                    Account.folder_id.isnot(None),
-                    Account.profile_id.isnot(None),
-                    Account.is_active == True,
-                  )
-                    )
-                )
-        
-        sessionmaker= cxt['sessionmaker']
-        
-        async with sessionmaker() as _session:
-            _session: AsyncSession
-            result = await execute_and_catch_db_error(_session.execute(query),
-                                                      _session)
-            accounts: list[Account] = result.scalars().all()
+    """Периодический опрос инстаграмных ящиков.
 
-        _redis_pool= get_redis_pool()
+    Имя без площадки — историческое: id джоба лежит в постоянном сторе
+    APScheduler (auth/endpoints.py:76), так что переименование означало бы
+    снести джоб и завести заново.
+    """
+    print('TASK FROM ARQ ✅')
 
-        for account in accounts:
-            folder_id = account.folder_id
-            profile_id = account.profile_id
+    await _enqueue_polling_jobs(cxt,
+                                PlatformEnum.INSTAGRAM.value)
 
-            if folder_id and profile_id:
 
-                _key = f'lock:polling_account:{account.id}'
-                task_lock = acquire_task_lock(_key)
+async def start_polling_for_facebook_accounts(cxt):
+    """Периодический опрос фейсбучных ящиков.
 
-                if not task_lock:
-                    continue
-                
-                is_request = False
+    Отдельная задача, а не общая с инстаграмом, ради своего такта: разбор
+    разметки ждёт прорисовку списка чатов (до 18 секунд), тогда как инстаграм
+    снимает готовый JSON с сетевого ответа — минутный такт фейсбуку ни к чему.
+    Заодно площадку можно гасить целиком, не трогая соседнюю.
 
-                job = await _redis_pool.enqueue_job(
-                    'parse_account',
-                    account.id,
-                    folder_id,
-                    profile_id,
-                    task_lock,
-                    is_request,
-                    _job_id=_key,
-                    _queue_name='arq:polling',
-                )
+    Развести две площадки по времени расписание не может: планировщик
+    управляет моментом постановки в очередь, а не длительностью прохода.
+    Понадобится взаимное исключение — его место лок на общий ресурс, то есть
+    на vision-профиль, а не на площадку.
+    """
+    print('TASK FROM FACEBOOK ARQ ✅')
 
-                print('ACCOUNT PARSE JOB RUNNING...', job)
+    await _enqueue_polling_jobs(cxt,
+                                PlatformEnum.FACEBOOK.value)
 
 
 async def start_polling_request_messages_for_accounts(cxt):
-        print('TASK FROM REQUEST ARQ ✅')
-        query = (
-              select(Account)\
-              .where(
-                  and_(
-                    Account.folder_id.isnot(None),
-                    Account.profile_id.isnot(None),
-                    Account.is_active == True,
-                  )
-                    )
-                )
-        
-        sessionmaker= cxt['sessionmaker']
-        
-        async with sessionmaker() as _session:
-            _session: AsyncSession
-            result = await execute_and_catch_db_error(_session.execute(query),
-                                                      _session)
-            accounts: list[Account] = result.scalars().all()
+    """Периодический обход папки запросов — пока только инстаграмной.
 
-        _redis_pool= get_redis_pool()
+    Аналога /direct/requests/ у фейсбука мы ещё не смотрели, поэтому его
+    ящики сюда не попадают: до разделения задач они приезжали в parse_account
+    с is_request и упирались там в заглушку.
+    """
+    print('TASK FROM REQUEST ARQ ✅')
 
-        for account in accounts:
-            folder_id = account.folder_id
-            profile_id = account.profile_id
-
-            if folder_id and profile_id:
-
-                _key = f'lock:polling_request_account:{account.id}'
-                task_lock = acquire_task_lock(_key)
-
-                if not task_lock:
-                    continue
-                
-                is_request = True
-
-                job = await _redis_pool.enqueue_job(
-                    'parse_account',
-                    account.id,
-                    folder_id,
-                    profile_id,
-                    task_lock,
-                    is_request,
-                    _job_id=_key,
-                    _queue_name='arq:polling',
-                )
-
-                print('ACCOUNT PARSE JOB RUNNING...', job)
+    await _enqueue_polling_jobs(cxt,
+                                PlatformEnum.INSTAGRAM.value,
+                                is_request=True)
 
 
 async def start_task_for_check_unaswer_coffee_threads(cxt):
@@ -194,6 +225,7 @@ async def start_task_for_check_unaswer_coffee_threads(cxt):
     query = (
         select(Thread, Message)
         .join(Thread.account)  # INNER JOIN: треды без аккаунта отсекутся
+        .join(Brand, Brand.id == Account.brand_id)
         .where(
             or_(
                 and_(Thread.coffee_state.is_not(None),
@@ -202,6 +234,7 @@ async def start_task_for_check_unaswer_coffee_threads(cxt):
                      Thread.link_state != text("'null'::jsonb")),
             ),
             Account.is_active.is_(True),
+            Brand.is_active.is_(True),
         )
         .outerjoin(
             last_message_subquery,
@@ -302,21 +335,42 @@ async def parse_account(cxt,
                                                       profile_id)
 
         await sleep(3)
-        
-        async with sessionmaker() as _session:
-            await test_playwright(account,
-                                profile_port,
-                                folder_id,
-                                profile_id,
-                                redis_pool,
-                                _session,
-                                is_request)
+
+        # Развилка по площадке. До неё фейсбучный ящик уходил в
+        # test_playwright и открывал instagram.com/direct/inbox — ошибки не
+        # было, просто чужой инбокс и пустая выдача.
+        if account.platform == PlatformEnum.FACEBOOK:
+            if is_request:
+                # Со своей периодической задачей фейсбучные ящики сюда больше
+                # не приезжают: папку запросов обходит инстаграмная задача,
+                # и фильтр по площадке их не берёт. Ветка осталась страховкой
+                # на ручной запуск parse_account.
+                print(f'[fb] папка запросов не реализована, ящик {account_id} пропущен')
+                return
+
+            async with sessionmaker() as _session:
+                await parse_facebook_account(account,
+                                             profile_port,
+                                             redis_pool,
+                                             _session)
+        else:
+            async with sessionmaker() as _session:
+                await test_playwright(account,
+                                    profile_port,
+                                    folder_id,
+                                    profile_id,
+                                    redis_pool,
+                                    _session,
+                                    is_request)
     except Exception as ex:
         print(ex)
     finally:
-        _key = f'lock:polling_account:{account_id}' if not is_request\
-         else f'lock:polling_request_account:{account.id}'
-        release_task_lock(_key,
+        # Ключ считает polling_lock_key — та же функция, которой лок ставила
+        # периодическая задача. Здесь важен account_id, а не account.id:
+        # при не найденном ящике мы выходим раньше, но finally выполняется
+        # всё равно, и ветка с is_request падала бы на None, не отпустив лок.
+        release_task_lock(polling_lock_key(account_id,
+                                           is_request),
                           task_lock)
 
 
@@ -362,11 +416,22 @@ async def parse_thread(cxt,
             async with sessionmaker() as _session:
                 _session: AsyncSession
                 thread = await _session.merge(thread)
-                await parse_thread_playwright(account,
-                                              thread,
-                                              profile_port,
-                                              _session,
-                                              redis)
+
+                # Та же развилка, что в parse_account, и по той же причине:
+                # разбор сообщений у площадок разный, а всё вокруг — лок,
+                # профиль, сценарии, вебсокеты — общее.
+                if account.platform == PlatformEnum.FACEBOOK:
+                    await parse_facebook_thread(account,
+                                                thread,
+                                                profile_port,
+                                                _session,
+                                                redis)
+                else:
+                    await parse_thread_playwright(account,
+                                                  thread,
+                                                  profile_port,
+                                                  _session,
+                                                  redis)
     finally:
         release_lock(account_id, thread_id, available_lock)
 
@@ -377,14 +442,11 @@ async def send_message_to_thread(cxt,
                                  message_id: int):
     print('TASK TRY SEND MESSAGE ✅')
     query = (
-        select(Account)\
+        active_accounts_query()
         .where(
-            and_(
-                Account.folder_id.isnot(None),
-                Account.profile_id.isnot(None),
-                Account.is_active == True,
-                Account.id == account_id,
-            )
+            Account.folder_id.isnot(None),
+            Account.profile_id.isnot(None),
+            Account.id == account_id,
         )
     )
 
@@ -495,13 +557,26 @@ async def send_message_to_thread(cxt,
                     async with sessionmaker() as _session:
                         _session: AsyncSession
                         await _session.merge(message)
-                        await playwright_send_message(message,
-                                                    profile_port,
-                                                    folder_id,
-                                                    profile_id,
-                                                    _session,
-                                                    redis,
-                                                    media_type)  
+
+                        # Третья развилка по площадке, рядом с такими же в
+                        # parse_account и parse_thread. Всё до неё — поиск
+                        # ящика, лок, запуск профиля, статус moderated и
+                        # событие о нём — у площадок общее.
+                        if account.platform == PlatformEnum.FACEBOOK:
+                            await send_facebook_message(message,
+                                                        profile_port,
+                                                        folder_id,
+                                                        profile_id,
+                                                        _session,
+                                                        redis)
+                        else:
+                            await playwright_send_message(message,
+                                                        profile_port,
+                                                        folder_id,
+                                                        profile_id,
+                                                        _session,
+                                                        redis,
+                                                        media_type)  
         else:
             print('error 3')
 
@@ -947,19 +1022,19 @@ async def background_ai_generation(cxt,
         # print(f'is memory updated - {memory_updated}')
         print('basic behaivor...')
 
-        # account_timezone = utc_timezones.get(thread.account.utc, None)
+        # account_timezone = utc_timezones.get(thread.account.brand.utc, None)
 
         messages_for_raw_log = await get_N_last_messages(message_count=50,
                                                         thread_id=thread.id,
                                                         session=_session)
         raw_messages_log, _, _ = await get_raw_messages_log_and_new_last_message_id(messages_for_raw_log,
-                                                                                    tz=thread.account.utc)
+                                                                                    tz=thread.account.brand.utc)
 
-        generated_text = await generate_new_message_to_thread(account_info=thread.account.information,
+        generated_text = await generate_new_message_to_thread(account_info=thread.account.brand.information,
                                                             thread=thread,
                                                             thread_context=thread.context,
                                                             new_messages=raw_messages_log,
-                                                            account_utc=thread.account.utc)
+                                                            account_utc=thread.account.brand.utc)
 
         message_type = MessageTypeEnum.TEXT
         
@@ -1045,21 +1120,21 @@ async def background_how_are_you_generation(cxt,
 
         print('how are you behaivor ...')
 
-        # account_timezone = utc_timezones.get(thread.account.utc, None)
+        # account_timezone = utc_timezones.get(thread.account.brand.utc, None)
 
         messages_for_raw_log = await get_N_last_messages(message_count=50,
                                                         thread_id=thread.id,
                                                         session=_session)
         raw_messages_log, _, _ = await get_raw_messages_log_and_new_last_message_id(messages_for_raw_log,
-                                                                                    tz=thread.account.utc)
+                                                                                    tz=thread.account.brand.utc)
 
         # print(raw_messages_log)
 
-        generated_text = await generate_how_are_you_message_to_thread(account_info=thread.account.information,
+        generated_text = await generate_how_are_you_message_to_thread(account_info=thread.account.brand.information,
                                                                       thread=thread,
                                                                       thread_context=thread.context,
                                                                       new_messages=raw_messages_log,
-                                                                      account_utc=thread.account.utc)
+                                                                      account_utc=thread.account.brand.utc)
 
         message_type = MessageTypeEnum.TEXT
         
@@ -1133,7 +1208,7 @@ async def background_coffee_scenario(cxt,
 
         coffee_state = get_coffee_state(thread)
 
-        # account_timezone = utc_timezones.get(thread.account.utc, None)
+        # account_timezone = utc_timezones.get(thread.account.brand.utc, None)
 
         if not coffee_state:
             print(' -> NOT COFFEE STATE!!!')
@@ -1180,7 +1255,7 @@ async def background_coffee_scenario(cxt,
                                                                                                   thread.account,
                                                                                                   coffee_state,
                                                                                                   coffee_photos,
-                                                                                                  account_utc=thread.account.utc)
+                                                                                                  account_utc=thread.account.brand.utc)
             # generated_text, attachment = generated_message_data
             # generated_text = generated_message_data.text
             # attachment = generated_message_data.attachment
@@ -1192,14 +1267,14 @@ async def background_coffee_scenario(cxt,
 
             #     raw_messages_log, _, _ = await get_raw_messages_log_and_new_last_message_id(last_messages)
 
-            #     generated_text = await generate_new_message_to_thread(account_info=thread.account.information,
+            #     generated_text = await generate_new_message_to_thread(account_info=thread.account.brand.information,
             #                                                         thread=thread,
             #                                                         thread_context=thread.context,
             #                                                         new_messages=raw_messages_log)
             # elif current_step == 3:
             #     print(' -> inside current_step 3...')
             #     purpose = attachment.pop('purpose')
-            #     generated_text = await generate_caption_to_coffee_scenario_photo(account_info=thread.account.information,
+            #     generated_text = await generate_caption_to_coffee_scenario_photo(account_info=thread.account.brand.information,
             #                                                                     thread=thread,
             #                                                                     new_messages=last_messages,
             #                                                                     purpose=purpose)
@@ -1207,11 +1282,11 @@ async def background_coffee_scenario(cxt,
         else:
             print('basic behaivor...')
 
-            generated_text = await generate_new_message_to_thread(account_info=thread.account.information,
+            generated_text = await generate_new_message_to_thread(account_info=thread.account.brand.information,
                                                                   thread=thread,
                                                                   thread_context=thread.context,
                                                                   new_messages=raw_messages_log,
-                                                                  account_utc=thread.account.utc)
+                                                                  account_utc=thread.account.brand.utc)
             generated_message_data = GeneratedAnswerSchema(text=generated_text)
 
         message_type = MessageTypeEnum.TEXT
@@ -1480,7 +1555,7 @@ async def background_link_scenario(cxt,
                                                          session=_session)
         raw_messages_log, _, _ = await get_raw_messages_log_and_new_last_message_id(
             messages_for_raw_log,
-            tz=thread.account.utc or 'UTC')
+            tz=thread.account.brand.utc or 'UTC')
 
         # Порог проверяется только у активного сценария. На паузе задача просто
         # отвечает как обычно: обычная генерация уже заглушена в диспатчере,
@@ -1533,7 +1608,7 @@ async def background_link_scenario(cxt,
                 account=thread.account,
                 scenario_photos=scenario_photos,
                 last_messages=raw_messages_log,
-                account_utc=thread.account.utc)
+                account_utc=thread.account.brand.utc)
 
             if not generated_message_data:
                 # Ссылки убрали после активации: отправлять нечего, отменяем
@@ -1575,7 +1650,7 @@ async def background_link_scenario(cxt,
                 home_photos=home_photos,
                 last_messages=raw_messages_log,
                 photo_data=link_state.home_photo_data,
-                account_utc=thread.account.utc)
+                account_utc=thread.account.brand.utc)
 
         generated_text = generated_message_data.text
         attachment = generated_message_data.attachment
@@ -1627,7 +1702,7 @@ async def background_link_scenario(cxt,
         if fired_trigger:
             link_state.status = LinkStatusEnum.COMPLETED
             link_state.trigger = fired_trigger
-            link_state.sent_links = normalize_social_links(thread.account.social_media_links)
+            link_state.sent_links = normalize_social_links(thread.account.brand.social_media_links)
             link_state.sent_message_id = sent_message_id
             link_state.completed_at = datetime.now(tz=timezone.utc)
 

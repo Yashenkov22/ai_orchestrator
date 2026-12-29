@@ -24,7 +24,6 @@ from utils.base import generate_valid_media_url
 
 from websocket.redis_listener import publish_event
 
-from config import ID_LIST_FOR_PERMISSION
 
 
 message_router = APIRouter(tags=['Messages'],
@@ -58,12 +57,12 @@ async def new_get_messages(admin: admin_dependency,
         .offset(elements_on_page * (page-1))\
     )
 
-    if not is_main_admin:
+    if admin.account_ids is not None:
         query = query.where(
-            Message.thread.has(Thread.account_id.in_(ID_LIST_FOR_PERMISSION)),
+            Message.thread.has(Thread.account_id.in_(admin.account_ids)),
         )
         count_query = count_query.where(
-            Message.thread.has(Thread.account_id.in_(ID_LIST_FOR_PERMISSION)),
+            Message.thread.has(Thread.account_id.in_(admin.account_ids)),
         )
 
     query = query.offset(elements_on_page * (page-1))\
@@ -132,9 +131,8 @@ async def get_thread_messages(thread_id: str,
     if not thread:
         raise HTTPException(status_code=404, detail="Thread not found")
     
-    if not is_main_admin:
-        if thread.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(thread.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
     msg_result = await session.execute(
         select(Message).options(joinedload(Message.attachment))
@@ -209,9 +207,8 @@ async def new_get_messages(admin: admin_dependency,
     
     message = result.unique().scalar_one_or_none()
     
-    if not is_main_admin:
-        if message.thread.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(message.thread.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
     _attachments = message.attachments
     content = message.text or ""
@@ -260,9 +257,8 @@ async def create_new_message(data: CreateMessageSchema,
     
     account_id = thread.account_id
     
-    if not is_main_admin:
-        if account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
     if not account_id:
         print('Account_id not found')
@@ -378,9 +374,8 @@ async def delete_message_from_thread(message_id: int,
 
     _message = _message.scalar_one_or_none()
 
-    if not is_main_admin:
-        if _message.thread.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(_message.thread.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
     if not _message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,

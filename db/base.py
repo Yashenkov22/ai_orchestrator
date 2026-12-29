@@ -33,7 +33,8 @@ from utils.enums import (AIModelEnum,
                          SessionStatusEnum,
                          ThreadColorEnum,
                          ScenarioStatus,
-                         ScenarioEvaluationType)
+                         ScenarioEvaluationType,
+                         PlatformEnum)
 
 from config import db_url
 
@@ -43,11 +44,24 @@ Base = declarative_base()
 
 
 class InstaUser(Base):
+    # Имя класса историческое: таблица общая для собеседников всех площадок,
+    # площадку различает колонка platform.
     __tablename__ = 'users'
+    __table_args__ = (
+        UniqueConstraint(
+            'platform',
+            'insta_id',
+            name='uq_users_platform_insta_id',
+        ),
+    )
     
     id = Column(BigInteger,
                 primary_key=True,
                 index=True)
+    platform = Column(String,
+                      nullable=False,
+                      default=PlatformEnum.INSTAGRAM,
+                      server_default=PlatformEnum.INSTAGRAM.value)
     insta_id = Column(String,
                       nullable=True,
                       default=None)
@@ -59,8 +73,7 @@ class InstaUser(Base):
                       default=None)
     photo_url =Column(String(2048),
                       nullable=True,
-                      default=None,
-                      unique=True)
+                      default=None)
     
     threads = relationship(
         "Thread",
@@ -68,12 +81,91 @@ class InstaUser(Base):
     )
 
 
+class Brand(Base):
+    """Персона, от имени которой ведётся переписка.
+
+    Бренд — это человек: текст для промпта, таймзона, ссылки на соцсети,
+    библиотека фото для сценариев. Ящики (Account) — это логины площадок,
+    через которые он пишет. У одного бренда их может быть несколько, в том
+    числе несколько на одной площадке: основной и региональный инстаграм,
+    замена после бана.
+
+    Всё, что лежит здесь, иначе пришлось бы дублировать на каждый ящик:
+    заново писать персону и заново заливать те же файлы.
+    """
+
+    __tablename__ = 'brands'
+
+    id = Column(BigInteger,
+                primary_key=True,
+                index=True)
+    name = Column(String,
+                  nullable=False)
+    information = Column(Text)
+    utc = Column(String,
+                 nullable=True,
+                 default=None)
+    social_media_links = Column(ARRAY(String),  # ['<link>', '<link>'] — только ссылки
+                                nullable=True,
+                                default=None)
+    ai_model_id = Column(Integer,
+                         ForeignKey('ai_models.id'),
+                         nullable=True,
+                         default=None)
+    # Рубильник на весь бренд. Собственный is_active ящиков он не трогает:
+    # ящик работает, когда включены оба, а выключенные точечно так и остаются
+    # выключенными после обратного включения бренда.
+    #
+    # server_default именно 'true': с 'false' миграция погасила бы все бренды
+    # разом и поллинг встал бы целиком.
+    is_active = Column(Boolean,
+                       nullable=False,
+                       default=True,
+                       server_default='true')
+    created_at = Column(TIMESTAMP(timezone=True),
+                        nullable=True,
+                        default=None)
+
+    ai_model = relationship('AIModel',
+                            back_populates='brands')
+
+    accounts = relationship(
+        "Account",
+        back_populates="brand",
+        cascade="all, delete-orphan"
+    )
+
+    coffee_photos = relationship(
+        "CoffeeScenarioPhoto",
+        back_populates="brand",
+        cascade="all, delete-orphan"
+    )
+
+
 class Account(Base):
     __tablename__ = 'accounts'
+    __table_args__ = (
+        UniqueConstraint(
+            'platform',
+            'username',
+            name='uq_accounts_platform_username',
+        ),
+    )
     
     id = Column(BigInteger,
                 primary_key=True,
                 index=True)
+    brand_id = Column(
+        BigInteger,
+        ForeignKey("brands.id",
+                   ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    platform = Column(String,
+                      nullable=False,
+                      default=PlatformEnum.INSTAGRAM,
+                      server_default=PlatformEnum.INSTAGRAM.value)
     insta_id = Column(String,
                       nullable=True,
                       default=None)
@@ -82,18 +174,13 @@ class Account(Base):
                       default=None)
     photo_url =Column(String(2048),
                       nullable=True,
-                      default=None,
-                      unique=True)
+                      default=None)
     username = Column(String,
-                      nullable=False,
-                      unique=True)
+                      nullable=False)
     view_name = Column(String,
                       nullable=True,
                       default=None)
     password = Column(String)
-    utc = Column(String,
-                 nullable=True,
-                 default=None)
     # session = Column(JSONB,
     #                  nullable=True,
     #                  default=None)
@@ -123,34 +210,24 @@ class Account(Base):
     last_comment_notification_at = Column(TIMESTAMP(timezone=True),  # время самого свежего обработанного коммента
                                           nullable=True,
                                           default=None)
-    social_media_links = Column(ARRAY(String),  # ['<link>', '<link>'] — только ссылки
-                                nullable=True,
-                                default=None)
-    # ai settings
-    ai_model_id = Column(Integer,
-                         ForeignKey('ai_models.id'),
-                         nullable=True,
-                         default=None)
     folder_id = Column(String,
                       nullable=True,
                       default=None)
     profile_id = Column(String,
                         nullable=True,
                         default=None)
-    information = Column(Text)
     #
     
-    ai_model = relationship('AIModel',
-                            back_populates="accounts")
+    # lazy='selectin': бренд подгружается вместе с ящиком всегда. Иначе любое
+    # чтение account.brand.information в воркере падало бы с MissingGreenlet —
+    # ленивая загрузка в асинхронной сессии не работает, а таких чтений
+    # полсотни. Таблица брендов маленькая, лишний запрос ничего не стоит.
+    brand = relationship('Brand',
+                         back_populates='accounts',
+                         lazy='selectin')
     
     threads = relationship(
         "Thread",
-        back_populates="account",
-        cascade="all, delete-orphan"
-    )
-
-    coffee_photos = relationship(
-        "CoffeeScenarioPhoto",
         back_populates="account",
         cascade="all, delete-orphan"
     )
@@ -171,12 +248,12 @@ class CoffeeScenarioPhoto(Base):
         index=True,
     )
 
-    account_id = Column(
+    brand_id = Column(
         BigInteger,
-        ForeignKey("accounts.id",
-        ondelete="SET NULL"),
-        nullable=True,
-        default=None,
+        ForeignKey("brands.id",
+                   ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
 
     media_url = Column(
@@ -199,8 +276,8 @@ class CoffeeScenarioPhoto(Base):
                          nullable=True,
                          default=None)
 
-    account = relationship(
-        "Account",
+    brand = relationship(
+        "Brand",
         back_populates="coffee_photos"
     )
 
@@ -314,6 +391,40 @@ class Admin(Base):
 
 
 
+class AdminBrand(Base):
+    """Какие бренды выданы админу.
+
+    Права хранятся по бренду, а не по ящику: иначе каждый новый фейсбук-ящик
+    пришлось бы руками раздавать всем, у кого уже был инстаграм того же
+    бренда. Выдан бренд — выданы все его ящики, нынешние и будущие.
+
+    Суперадмина здесь нет и быть не должно: у него прав на всё, и строки для
+    него только расходились бы с этим фактом.
+
+    Связей (relationship) намеренно нет: права читаются одним запросом сразу
+    в множества id (см. load_admin_scope_ids), а не обходом объектов.
+    """
+
+    __tablename__ = 'admin_brands'
+
+    admin_id = Column(
+        BigInteger,
+        ForeignKey("admins.id",
+                   ondelete="CASCADE"),
+        primary_key=True,
+    )
+    brand_id = Column(
+        BigInteger,
+        ForeignKey("brands.id",
+                   ondelete="CASCADE"),
+        primary_key=True,
+        index=True,
+    )
+    created_at = Column(TIMESTAMP(timezone=True),
+                        nullable=True,
+                        default=None)
+
+
 class AIModel(Base):
     __tablename__ = 'ai_models'
 
@@ -322,7 +433,7 @@ class AIModel(Base):
                 index=True)
     name = Column(String)
 
-    accounts = relationship('Account',
+    brands = relationship('Brand',
                           back_populates="ai_model")
 
 
@@ -457,389 +568,7 @@ class CommentNotification(Base):
         back_populates="comment_notifications",
         foreign_keys=[account_id]
     )
-################ new idea
 
-# class Scenario(Base):
-#     __tablename__ = "scenarios"
-
-#     id = Column(
-#         BigInteger,
-#         primary_key=True,
-#         index=True,
-#     )
-
-#     name = Column(
-#         String(255),
-#         nullable=False,
-#     )
-
-#     description = Column(
-#         Text,
-#         nullable=True,
-#     )
-
-#     created_at = Column(
-#         TIMESTAMP(timezone=True),
-#         nullable=True,
-#         default=None,
-#     )
-
-#     updated_at = Column(
-#         TIMESTAMP(timezone=True),
-#         nullable=True,
-#         default=None,
-#     )
-
-#     steps = relationship(
-#         "ScenarioStep",
-#         back_populates="scenario",
-#         cascade="all, delete-orphan",
-#         order_by="ScenarioStep.order",
-#     )
-
-#     # наводящие вопросы с вероятностным выбором ответа из перечня для дальнейших переходов к другим шагам
-#     evaluations = relationship(
-#         "ScenarioEvaluation",
-#         back_populates="scenario",
-#         cascade="all, delete-orphan",
-#     )
-
-#     thread_scenarios = relationship(
-#         "ThreadScenario",
-#         back_populates="scenario",
-#         cascade="all, delete-orphan",
-#     )
-
-# class ScenarioStep(Base):
-#     __tablename__ = "scenario_steps"
-
-#     id = Column(
-#         BigInteger,
-#         primary_key=True,
-#         index=True,
-#     )
-
-#     scenario_id = Column(
-#         BigInteger,
-#         ForeignKey(
-#             "scenarios.id",
-#             ondelete="CASCADE",
-#         ),
-#         nullable=False,
-#         index=True,
-#     )
-
-#     order = Column(
-#         Integer,
-#         nullable=False,
-#     )
-
-#     name = Column(
-#         String(255),
-#         nullable=False,
-#     )
-
-#     # action
-#     instructions = Column(
-#         Text,
-#         nullable=False,
-#     )
-
-#     scenario = relationship(
-#         "Scenario",
-#         back_populates="steps",
-#     )
-
-#     # наводящие вопросы с вероятностным выбором ответа из перечня для дальнейших переходов к другим шагам
-#     # evaluations = relationship(
-
-#     #     "ScenarioEvaluation",
-
-#     #     back_populates="step",
-
-#     #     cascade="all, delete-orphan",
-
-#     #     order_by="ScenarioEvaluation.id",
-
-#     # )
-
-#     outgoing_transitions = relationship(
-#         "ScenarioTransition",
-#         foreign_keys="ScenarioTransition.from_step_id",
-#         back_populates="from_step",
-#         cascade="all, delete-orphan",
-#     )
-
-#     incoming_transitions = relationship(
-#         "ScenarioTransition",
-#         foreign_keys="ScenarioTransition.to_step_id",
-#         back_populates="to_step",
-#     )
-
-#     __table_args__ = (
-#         UniqueConstraint(
-#             "scenario_id",
-#             "order",
-#             name="uq_scenario_step_order",
-#         ),
-#     )
-
-
-# class ScenarioTransitionCondition(Base):
-#     __tablename__ = "scenario_transition_conditions"
-
-#     id = Column(
-#         BigInteger,
-#         primary_key=True,
-#         index=True,
-#     )
-
-#     transition_id = Column(
-#         BigInteger,
-#         ForeignKey(
-#             "scenario_transitions.id",
-#             ondelete="CASCADE",
-#         ),
-#         nullable=False,
-#         index=True,
-#     )
-
-#     evaluation_id = Column(
-#         BigInteger,
-#         ForeignKey(
-#             "scenario_evaluations.id",
-#             ondelete="CASCADE",
-#         ),
-#         nullable=False,
-#         index=True,
-#     )
-
-#     operator = Column(
-#         String(50),
-#         nullable=False,
-#     )
-
-#     value = Column(
-#         String(255),
-#         nullable=False,
-#     )
-
-#     min_probability = Column(
-#         Float,
-#         nullable=True,
-#     )
-
-#     transition = relationship(
-#         "ScenarioTransition",
-#         back_populates="conditions",
-#     )
-
-#     evaluation = relationship(
-#         "ScenarioEvaluation",
-#     )
-
-
-# # типизированный вероятностный вопрос ответ
-# class ScenarioEvaluation(Base):
-#     __tablename__ = "scenario_evaluations"
-
-#     id = Column(
-#         BigInteger,
-#         primary_key=True,
-#         index=True,
-#     )
-
-#     scenario_id = Column(
-#         BigInteger,
-#         ForeignKey(
-#             "scenarios.id",
-#             ondelete="CASCADE",
-#         ),
-#         nullable=False,
-#         index=True,
-#     )
-
-#     question = Column(
-#         Text,
-#         nullable=False,
-#     )
-
-#     type = Column(
-#         String(50),
-#         nullable=False,
-#     )
-
-#     choices = Column(
-#         JSONB,
-#         nullable=True,
-#     )
-
-#     scenario = relationship(
-#         "Scenario",
-#         back_populates="evaluations",
-#     )
-
-
-# class ScenarioTransition(Base):
-#     __tablename__ = "scenario_transitions"
-
-#     id = Column(
-#         BigInteger,
-#         primary_key=True,
-#         index=True,
-#     )
-
-#     from_step_id = Column(
-#         BigInteger,
-#         ForeignKey(
-#             "scenario_steps.id",
-#             ondelete="CASCADE",
-#         ),
-#         nullable=False,
-#         index=True,
-#     )
-
-#     to_step_id = Column(
-#         BigInteger,
-#         ForeignKey(
-#             "scenario_steps.id",
-#             ondelete="SET NULL",
-#         ),
-#         nullable=True,
-#         index=True,
-#     )
-
-#     # name = Column(
-#     #     String(255),
-#     #     nullable=False,
-#     # )
-
-#     # conditions = Column(
-#     #     JSONB,
-#     #     nullable=True,
-#     #     default=None,
-#     # )
-
-#     # priority = Column(
-#     #     Integer,
-#     #     nullable=False,
-#     #     default=0,
-#     #     server_default="0",
-#     # )
-
-#     from_step = relationship(
-#         "ScenarioStep",
-#         foreign_keys=[from_step_id],
-#         back_populates="outgoing_transitions",
-#     )
-
-#     to_step = relationship(
-#         "ScenarioStep",
-#         foreign_keys=[to_step_id],
-#         back_populates="incoming_transitions",
-#     )
-
-#     conditions = relationship(
-#         "ScenarioTransitionCondition",
-#         back_populates="transition",
-#         cascade="all, delete-orphan",
-#     )
-
-
-# class ThreadScenario(Base):
-#     __tablename__ = "thread_scenarios"
-
-#     id = Column(
-#         BigInteger,
-#         primary_key=True,
-#         index=True,
-#     )
-
-#     thread_id = Column(
-#         BigInteger,
-#         ForeignKey(
-#             "threads.id",
-#             ondelete="CASCADE",
-#         ),
-#         nullable=False,
-#         index=True,
-#     )
-#     scenario_id = Column(
-#         BigInteger,
-#         ForeignKey(
-#             "scenarios.id",
-#             ondelete="CASCADE",
-#         ),
-#         nullable=False,
-#         index=True,
-#     )
-
-#     current_step_id = Column(
-#         BigInteger,
-#         ForeignKey(
-#             "scenario_steps.id",
-#             ondelete="SET NULL",
-#         ),
-#         nullable=True,
-#         index=True,
-#     )
-
-#     status = Column(
-#         String(50),
-#         nullable=False,
-#         default=ScenarioStatus.ACTIVE.value,
-#         server_default=ScenarioStatus.ACTIVE.value,
-#         # index=True,
-#     )
-
-#     state = Column(
-#         JSON,
-#         nullable=False,
-#         default=dict,
-#     )
-
-#     started_at = Column(
-#         TIMESTAMP(timezone=True),
-#         nullable=True,
-#         default=None,
-#     )
-
-#     completed_at = Column(
-#         TIMESTAMP(timezone=True),
-#         nullable=True,
-#         default=None,
-#     )
-
-#     updated_at = Column(
-#         TIMESTAMP(timezone=True),
-#         nullable=True,
-#         default=None,
-#     )
-
-#     thread = relationship(
-#         "Thread",
-#         back_populates="thread_scenarios",
-#     )
-
-#     scenario = relationship(
-#         "Scenario",
-#         back_populates="thread_scenarios",
-#     )
-
-#     current_step = relationship(
-#         "ScenarioStep",
-#         foreign_keys=[current_step_id],
-#     )
-
-#     __table_args__ = (
-#         UniqueConstraint(
-#             "thread_id",
-#             "scenario_id",
-#             name="uq_thread_scenario",
-#         ),
-#     )
-
-############ end new idea
 
 class Thread(Base):
     __tablename__ = 'threads'
@@ -863,6 +592,32 @@ class Thread(Base):
         nullable=True,
         default=None,
     )
+    # Площадка чата. Выводится из account.platform и в этом смысле избыточна,
+    # но account_id — nullable с ON DELETE SET NULL: тред переживает свой
+    # ящик, и тогда площадку восстановить уже неоткуда. Плюс фильтр по
+    # площадке не требует join.
+    #
+    # Пишется один раз, при создании треда (try_add_new_thread), и дальше не
+    # меняется: чат не переезжает с инстаграма на фейсбук.
+    platform_type = Column(String,
+                           nullable=False,
+                           default=PlatformEnum.INSTAGRAM,
+                           server_default=PlatformEnum.INSTAGRAM.value)
+    # Превью последнего сообщения, как его показал список чатов площадки на
+    # момент последнего разбора. Только для фейсбука; у инстаграмных тредов
+    # остаётся NULL.
+    #
+    # Нужно, чтобы понимать, появилось ли в чате что-то новое. У инстаграма
+    # для этого есть время последнего сообщения прямо в списке, у фейсбука —
+    # только относительная подпись («14 минут назад») и вот эта строка.
+    # Сравнивать её с текстом последнего сообщения не выходит: у вложения
+    # без подписи текста нет вовсе, а список показывает локализованное
+    # «Ardian отправил(-а) фото.». Поэтому храним строку как есть и
+    # сравниваем выдачу списка саму с собой — тогда язык интерфейса не
+    # важен.
+    last_preview = Column(Text,
+                          nullable=True,
+                          default=None)
     is_approved = Column(Boolean, default=False)
     is_blocked = Column(Boolean, default=False,
                         server_default='false')

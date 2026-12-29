@@ -43,7 +43,7 @@ from utils.base import (generate_valid_insta_url,
                         generate_valid_media_url, get_raw_messages_log_and_new_last_message_id)
 from utils.scenarios import base_coffee_state, normalize_social_links
 
-from config import (ADMIN_URL, ID_LIST_FOR_PERMISSION,
+from config import (ADMIN_URL,
                     LINK_MIN_MESSAGES_UNTIL_ACTION, LINK_MAX_MESSAGES_UNTIL_ACTION)
 from utils.tasks import get_active_scenario, get_coffee_state, get_link_state
 from websocket.redis_listener import publish_event, publish_scenario_state_event
@@ -87,9 +87,22 @@ def link_state_for_api(thread: Thread,
 @thread_router.get("/list",
                    response_model=list[ListThreadElementSchema])
 async def get_threads(admin: admin_dependency,
-                      session: session_dependency):
-    admin_id, is_main_admin = admin
+                      session: session_dependency,
+                      brand_id: int | None = None):
+    """Список чатов.
 
+    `brand_id` — необязательный фильтр: чаты всех ящиков бренда, то есть и
+    инстаграма, и фейсбука разом. Без него — все доступные чаты, как было.
+    Отдельной ручки под бренд нет намеренно: отличается только отбор, а
+    сортировка, права и формат элемента те же.
+
+    Про `is_hidden`. Общий список скрытые ящики не показывает — это способ
+    разгрузить главный экран. Но когда бренд выбран явно, скрытие уже
+    сказано другими словами, и прятать половину его чатов значит показывать
+    пустоту вместо переписок. Поэтому с `brand_id` фильтр по `is_hidden` не
+    применяется — ровно как в списке по конкретному ящику
+    (`/threads/{account_id}/threads`), который тоже отдаёт всё.
+    """
     query = (
         select(Thread)
         .join(Thread.account)
@@ -101,13 +114,21 @@ async def get_threads(admin: admin_dependency,
             Thread.is_pinned.desc(),
             Thread.is_unread.desc(),
             Thread.timestamp_last_seen_message.desc(),
-        )\
-        .where(Account.is_hidden == False)
+        )
     )
 
-    if not is_main_admin:
+    if brand_id is None:
+        query = query.where(Account.is_hidden == False)
+    else:
+        if not admin.can_see_brand(brand_id):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                detail='Dont have permissions')
+
+        query = query.where(Account.brand_id == brand_id)
+
+    if admin.account_ids is not None:
         query = query.where(
-            Thread.account_id.in_(ID_LIST_FOR_PERMISSION),
+            Thread.account_id.in_(admin.account_ids),
         )
          
     result = await session.execute(query)
@@ -120,6 +141,7 @@ async def get_threads(admin: admin_dependency,
             "id": t.id,
             'account_id': t.account_id,
             "account_name": t.account.view_name or t.account.username,
+            'platform_type': t.platform_type,
             "user_name": t.insta_user.username,
             'has_unread': t.is_unread,
             'color_level': t.color_level,
@@ -146,9 +168,8 @@ async def get_threads_by_account_id(account_id: int,
                                     session: session_dependency):
     admin_id, is_main_admin = admin
 
-    if not is_main_admin:
-        if account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
     result = await session.execute(
         select(Thread)
@@ -173,6 +194,7 @@ async def get_threads_by_account_id(account_id: int,
             "id": t.id,
             'account_id': t.account_id,
             "account_name": t.account.view_name or t.account.username,
+            'platform_type': t.platform_type,
             "user_name": t.insta_user.username,
             'has_unread': t.is_unread,
             'color_level': t.color_level,
@@ -245,9 +267,8 @@ async def get_threads(admin: admin_dependency,
 
     thread, message_count = thread_data
     
-    if not is_main_admin:
-        if thread.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(thread.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
     message_list = []
 
@@ -273,7 +294,7 @@ async def get_threads(admin: admin_dependency,
         'language': thread.language,
         'account_information': {
             'photo_url': generate_valid_media_url(thread.account.photo_url),
-            'information': thread.account.information,
+            'information': thread.account.brand.information,
             'username': thread.account.view_name or thread.account.username,
             'full_name': thread.account.full_name,
             'account_id': thread.account_id,
@@ -297,9 +318,16 @@ async def get_threads(admin: admin_dependency,
     
     thread_info['context'] = thread.context or ''
     thread_info['notes'] = thread.notes or ''
-    
+
+    # Чат без сообщений — не экзотика: фейсбучный список чатов заводит тред
+    # раньше, чем разобраны сообщения, и до первого разбора их ноль. Раньше
+    # такого не возникало (инстаграмный путь создаёт тред, только увидев
+    # сообщения), поэтому переменная присваивалась внутри ветки и на пустом
+    # чате ручка падала с UnboundLocalError.
+    oldest_message_id = None
+
     if messages:
-        
+
         for message in messages:
             attachments = message.attachments
             attachment_list = []
@@ -329,7 +357,11 @@ async def get_threads(admin: admin_dependency,
             }
             message_list.append(message_dict)
 
-        oldest_message_id = message.id
+        # Выборка отсортирована created_at.desc() с limit 50, так что самое
+        # старое сообщение страницы — последнее. Раньше брали `message.id`,
+        # утёкшую из цикла переменную: значение то же, но держится оно на
+        # том, что цикл непустой и ничего после себя не переопределяет.
+        oldest_message_id = messages[-1].id
 
     thread_info['messages'] = reversed(message_list)
     thread_info['oldest_message_id'] = oldest_message_id
@@ -476,9 +508,8 @@ async def edit_color_level_by_thread_id(data: EditThreadColorLevelSchema,
     if not account_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail='Thread not found')
-    if not is_main_admin:
-        if account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
     
     update_query = (
         update(
@@ -519,9 +550,8 @@ async def edit_unread_mark_by_thread_id(data: EditThreadUnreadMarkSchema,
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail='Thread not found')
     
-    if not is_main_admin:
-        if account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
     
     update_query = (
         update(
@@ -564,9 +594,8 @@ async def edit_pin_mark_by_thread_id(data: EditThreadPinMarkSchema,
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail='Thread not found')
 
-    if not is_main_admin:
-        if thread.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(thread.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
     thread.is_pinned = not thread.is_pinned
         
@@ -597,9 +626,8 @@ async def edit_ai_model_by_thread_id(data: EditThreadAIModelSchema,
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail='Thread not found')
 
-    if not is_main_admin:
-        if thread.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(thread.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
     thread.ai_model = data.ai_model
         
@@ -630,9 +658,8 @@ async def edit_ai_temperature_by_thread_id(data: EditThreadAITemperatureSchema,
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail='Thread not found')
 
-    if not is_main_admin:
-        if thread.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(thread.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
     thread.ai_temperature = data.ai_temperature
         
@@ -663,9 +690,8 @@ async def edit_full_parse_mark_by_thread_id(data: EditThreadFullParseSchema,
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail='Thread not found')
 
-    if not is_main_admin:
-        if thread.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(thread.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
     thread.full_parse = not thread.full_parse
 
@@ -701,9 +727,8 @@ async def edit_notes_by_thread_id(data: EditThreadNotesSchema,
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail='Thread not found')
     
-    if not is_main_admin:
-        if account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
     
     update_query = (
@@ -748,9 +773,8 @@ async def edit_language_by_thread_id(data: EditThreadLanguageSchema,
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail='Thread not found')
 
-    if not is_main_admin:
-        if thread.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(thread.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
     thread.language = data.language
 
@@ -838,9 +862,8 @@ async def load_thread_for_scenario(thread_id: int,
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail='Thread not found')
 
-    if not is_main_admin:
-        if thread.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    if not admin.can_see_account(thread.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
     return thread
 
@@ -874,7 +897,7 @@ async def check_scenario_readiness(thread: Thread,
 
     uses_social_links = kind in SCENARIO_KINDS_WITH_SOCIAL_LINKS
 
-    social_media_links = (normalize_social_links(thread.account.social_media_links)
+    social_media_links = (normalize_social_links(thread.account.brand.social_media_links)
                           if uses_social_links else None)
 
     reasons = []

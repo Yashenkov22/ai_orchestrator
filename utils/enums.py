@@ -154,6 +154,16 @@ class CoffeeStepTypeSchema(str, Enum):
     PREPARING = 'preparing'
     
 
+class PlatformEnum(str, Enum):
+    """Площадка, на которой живёт ящик (Account).
+
+    Признак выбора драйвера: DOM-слой инстаграма и фейсбука разный, а всё
+    остальное — очереди, локи, сценарии, генерация — общее.
+    """
+    INSTAGRAM = 'instagram'
+    FACEBOOK = 'facebook'
+
+
 class ScenarioKindEnum(str, Enum):
     """Виды сценариев уровня чата. В чате активен не более одного."""
     COFFEE = 'coffee'

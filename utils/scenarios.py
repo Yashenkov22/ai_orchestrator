@@ -161,7 +161,7 @@ async def route_jev_coffee_scenario(thread: Thread,
     print(f'route step {current_step} for thread_id {thread.id}...')
 
     raw_messages_log, _, _ = await get_raw_messages_log_and_new_last_message_id(last_messages[:50],
-                                                                                tz=thread.account.utc)
+                                                                                tz=thread.account.brand.utc)
     
     match current_step:
         case 1:
@@ -583,7 +583,7 @@ async def generate_home_photo_answer(thread: Thread,
                   f' {last_send_time + timedelta(hours=HOME_PHOTO_COOLDOWN_HOURS)}')
         else:
             home_photo_id = await select_photo_for_thread(
-                account_info=account.information,
+                account_info=account.brand.information,
                 thread=thread,
                 new_messages=last_messages,
                 photos=home_photos,
@@ -601,7 +601,7 @@ async def generate_home_photo_answer(thread: Thread,
             'purpose': photo.purpose,
         }
         message_text = await generate_caption_to_coffee_scenario_photo(
-            account.information,
+            account.brand.information,
             thread,
             last_messages,
             photo.purpose,
@@ -610,7 +610,7 @@ async def generate_home_photo_answer(thread: Thread,
     else:
         attachment = None
         message_text = await generate_new_message_to_thread(
-            account_info=account.information,
+            account_info=account.brand.information,
             thread=thread,
             thread_context=thread.context,
             new_messages=last_messages,
@@ -629,8 +629,6 @@ async def do_current_step_coffee_scenario(jev_data: dict,
                                           account_utc: str | None = None):
     current_step = jev_data.get('current_step')
     last_messages = jev_data.get('last_messages')
-
-    print(last_messages)
 
     coffee_scenario_key = f'step_{current_step}'
 
@@ -657,7 +655,7 @@ async def do_current_step_coffee_scenario(jev_data: dict,
         else:
             # запрос в бд, проверка по времени last_send_time
             home_photo_id = await select_photo_for_thread(
-                account_info=account.information,
+                account_info=account.brand.information,
                 thread=thread,
                 new_messages=last_messages,
                 photos=home_photos,
@@ -673,14 +671,14 @@ async def do_current_step_coffee_scenario(jev_data: dict,
                 'purpose': photo.purpose,
             }
             # generate photo caption
-            message_text = await generate_caption_to_coffee_scenario_photo(account.information,
+            message_text = await generate_caption_to_coffee_scenario_photo(account.brand.information,
                                                                             thread,
                                                                             last_messages,
                                                                             photo.purpose,
                                                                             photo.description,
                                                                             account_utc=account_utc)
         else:
-            message_text = await generate_new_message_to_thread(account_info=thread.account.information,
+            message_text = await generate_new_message_to_thread(account_info=thread.account.brand.information,
                                                                 thread=thread,
                                                                 thread_context=thread.context,
                                                                 new_messages=last_messages,
@@ -692,7 +690,7 @@ async def do_current_step_coffee_scenario(jev_data: dict,
                                        home_photo_id=home_photo_id)
     
     elif scenario_step_type == CoffeeStepTypeSchema.TEXT_MESSAGE:
-        message_text = await generate_new_message_to_thread_coffee_scenario(account.information,
+        message_text = await generate_new_message_to_thread_coffee_scenario(account.brand.information,
                                                                             thread,
                                                                             scenario_step_insctruction,
                                                                             new_messages=last_messages,
@@ -707,7 +705,7 @@ async def do_current_step_coffee_scenario(jev_data: dict,
             case 3:
                 purpose = 'before'
 
-        message_text = await generate_caption_to_coffee_scenario_photo(account_info=thread.account.information,
+        message_text = await generate_caption_to_coffee_scenario_photo(account_info=thread.account.brand.information,
                                                                         thread=thread,
                                                                         new_messages=last_messages,
                                                                         purpose=purpose,
@@ -797,7 +795,7 @@ async def do_link_scenario_step(thread: Thread,
     Ссылки дописывает код, а не модель: модель ссылку переврёт. В промпте
     ей прямо запрещено писать адреса (см. ask-ветку 'links' в utils.ai).
     """
-    links_block = format_social_links(account.social_media_links)
+    links_block = format_social_links(account.brand.social_media_links)
 
     if not links_block:
         print(f' -> link scenario: у аккаунта {account.id} не заполнены social_media_links')
@@ -810,7 +808,7 @@ async def do_link_scenario_step(thread: Thread,
               f' отправляю только ссылки')
 
     caption = await generate_caption_to_coffee_scenario_photo(
-        account_info=account.information,
+        account_info=account.brand.information,
         thread=thread,
         new_messages=last_messages,
         # Без фото нужен другой промпт: иначе модель подведёт к картинке,

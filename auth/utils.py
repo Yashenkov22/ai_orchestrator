@@ -12,7 +12,13 @@ from jose import jwt, JWTError
 
 from utils.base import pwd_context
 
-from db.base import get_session, session as db_session_maker, Admin
+from sqlalchemy import select
+
+from db.base import (get_session,
+                     session as db_session_maker,
+                     Account,
+                     Admin,
+                     AdminBrand)
 from db.queries import (save_refresh_token_for_user,
                         get_admin_by_username,
                         get_admin_by_id,
@@ -60,8 +66,14 @@ class CurrentAdmin:
     username: str
     is_superadmin: bool
     scopes: frozenset[str]
-    # None = ограничений по аккаунтам нет. Персональный список появится
-    # на этапе 5 вместе с таблицей admin_accounts.
+    # None = ограничений нет (суперадмин). Пустое множество — это НЕ то же
+    # самое: оно значит «не выдано ни одного бренда», и такой админ не видит
+    # ничего.
+    #
+    # Хранятся права по брендам (таблица admin_brands), а account_ids —
+    # производное: все ящики выданных брендов. Так проверки и фильтры в
+    # ручках, и отсечка в сокете остались как были, по account_id.
+    brand_ids: Optional[frozenset[int]] = None
     account_ids: Optional[frozenset[int]] = None
 
     def __iter__(self):
@@ -86,13 +98,66 @@ class CurrentAdmin:
 
         return int(account_id) in self.account_ids
 
+    def can_see_brand(self, brand_id: Optional[int]) -> bool:
+        """Выдан ли этот бренд.
 
-def current_admin_from_model(admin: Admin) -> CurrentAdmin:
+        Отдельной проверки «а все ли ящики бренда мои» больше нет и не
+        нужно: бренд выдаётся целиком, частичного доступа не бывает.
+        """
+        if self.is_superadmin or self.brand_ids is None:
+            return True
+
+        if brand_id is None:
+            return True
+
+        return int(brand_id) in self.brand_ids
+
+
+async def load_admin_scope_ids(
+        admin_id: int,
+        session: AsyncSession) -> tuple[frozenset[int], frozenset[int]]:
+    """Выданные бренды и их ящики — одним запросом.
+
+    outerjoin, а не join: бренд без ящиков всё равно должен попасть в
+    brand_ids, иначе только что созданный бренд был бы не виден тому, кому
+    его выдали.
+    """
+    rows = (await execute_and_catch_db_error(
+        session.execute(
+            select(AdminBrand.brand_id, Account.id)
+            .outerjoin(Account, Account.brand_id == AdminBrand.brand_id)
+            .where(AdminBrand.admin_id == admin_id)
+        ),
+        session
+    )).all()
+
+    brand_ids = {brand_id for brand_id, _ in rows}
+    account_ids = {account_id for _, account_id in rows
+                   if account_id is not None}
+
+    return frozenset(brand_ids), frozenset(account_ids)
+
+
+async def build_current_admin(admin: Admin,
+                              session: AsyncSession) -> CurrentAdmin:
+    """CurrentAdmin вместе с правами.
+
+    Права читаются из БД на каждый запрос, а не берутся из claims токена:
+    так отзыв права срабатывает сразу, а не после истечения access-токена.
+    Суперадмину запрос не делается вовсе — у него прав на всё.
+    """
+    if admin.is_superadmin:
+        brand_ids = account_ids = None
+    else:
+        brand_ids, account_ids = await load_admin_scope_ids(admin.id, session)
+
     return CurrentAdmin(
         id=admin.id,
         username=admin.username,
         is_superadmin=bool(admin.is_superadmin),
         scopes=frozenset(admin.scopes or ()),
+        brand_ids=brand_ids,
+        account_ids=account_ids,
     )
 
 
@@ -211,7 +276,7 @@ async def get_current_admin(token: Annotated[str, Depends(o2auth_bearer)],
     if not admin:
         raise NOT_AUTHENTICATED_EXCEPTION
 
-    return current_admin_from_model(admin)
+    return await build_current_admin(admin, session)
 
 
 async def load_admin_rights(admin_id: int) -> Optional[CurrentAdmin]:
@@ -223,7 +288,11 @@ async def load_admin_rights(admin_id: int) -> Optional[CurrentAdmin]:
         admin = await get_admin_by_id(admin_id,
                                       _session)
 
-    return current_admin_from_model(admin) if admin else None
+        if not admin:
+            return None
+
+        # Внутри сессии: права читаются тем же запросом, что и в ручках.
+        return await build_current_admin(admin, _session)
     
 
 async def get_current_user_optional(

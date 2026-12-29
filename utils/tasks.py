@@ -894,11 +894,13 @@ async def process_threads(
             continue
 
         _insta_user = await check_insta_user(str(insta_user.get('interop_messaging_user_fbid')),
-                                             _session)
+                                             _session,
+                                             platform=account.platform)
 
         if not _insta_user:
             photo_url = await download_profile_pic(insta_user)
             insta_user['photo_url'] = photo_url
+            insta_user['platform'] = account.platform
             _insta_user = await try_add_insta_user(insta_user, _session)
 
         user_insta_id = _insta_user.insta_id
@@ -910,6 +912,7 @@ async def process_threads(
         if not current_thread:
             thread_data = {
                 'account_id': account.id,
+                'platform_type': account.platform,
                 'insta_user_id': _insta_user.id,
                 'thread_id': thread_key,
                 'timestamp_last_seen_message': None,

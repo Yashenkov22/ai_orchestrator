@@ -13,9 +13,12 @@ from db.queries import (execute_and_catch_db_error,
 
 from db.base import (Thread,
                      Account,
+                     AdminBrand,
+                     Brand,
                      CoffeeScenarioPhoto)
 
-from utils.schemas import (CreateCoffeeHomePhotoSchema, CreateCoffeeScenarioPhotoSchema, DetailCofeeScenarioPhotoSchema, PatchAccountSchema,
+from utils.schemas import (BrandProfilesSchema,
+                           CreateCoffeeHomePhotoSchema, CreateCoffeeScenarioPhotoSchema, DetailCofeeScenarioPhotoSchema, PatchAccountSchema,
                            NewAccountSchema, PatchHiddenMarkAccountSchema,
                            PatchInformationAccountSchema,
                            PatchPhotoAccountSchema, PatchUtcZoneAccountSchema, PatchViewNameAccountSchema,
@@ -24,15 +27,15 @@ from utils.schemas import (CreateCoffeeHomePhotoSchema, CreateCoffeeScenarioPhot
                            DetailSocialMediaLinksSchema,
                            EditSocialMediaLinksSchema)
 from utils.dependencies import (admin_dependency,
+                                arq_dependency,
                                 session_dependency)
 from utils.scenarios import normalize_social_links
+from websocket.redis_listener import publish_admin_rights_changed
 from utils.enums import ScenarioPhotoPurposeEnum
 
 from utils.encrypt import encrypt_password
 from utils.base import (generate_valid_media_url,
                         utc_timezones)
-
-from config import ID_LIST_FOR_PERMISSION
 
 
 account_router = APIRouter(tags=['Accounts'],
@@ -43,6 +46,7 @@ account_router = APIRouter(tags=['Accounts'],
 @account_router.post("/create")
 async def create_account(data: CreateAccountSchema,
                          admin: admin_dependency,
+                         redis_pool: arq_dependency,
                          session: session_dependency):
     admin_id, is_main_admin = admin
 
@@ -50,16 +54,27 @@ async def create_account(data: CreateAccountSchema,
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                             detail='Dont have permissions')
 
+    # Ник проверяется в пределах площадки: один и тот же ник в инстаграме и
+    # фейсбуке — обычное дело, и схема его теперь разрешает.
     check_account = await get_account_by_username(data.username,
-                                                  session)
+                                                  session,
+                                                  platform=data.platform)
 
     if check_account:
         raise HTTPException(status_code=400,
                             detail='Такая запись уже есть в БД')
-    
+
+    brand = await session.get(Brand, data.brand_id)
+
+    if not brand:
+        raise HTTPException(status_code=400,
+                            detail='Brand not found')
+
     insert_data = {
         'username': data.username,
         'password': encrypt_password(data.password),
+        'brand_id': data.brand_id,
+        'platform': data.platform,
         'created_at': datetime.now(tz=timezone.utc),
         'updated_at': datetime.now(tz=timezone.utc),
     }
@@ -70,12 +85,29 @@ async def create_account(data: CreateAccountSchema,
     await execute_and_catch_db_error(session.commit(),
                                      session,
                                      with_rollback=True)
-    
+
+    # У тех, кому выдан этот бренд, прибавился ящик. Их открытые соединения
+    # про него ещё не знают: account_ids читаются при подключении, и без
+    # этого события события нового ящика до них не дошли бы до
+    # переподключения.
+    brand_admin_ids = (await execute_and_catch_db_error(
+        session.execute(
+            select(AdminBrand.admin_id)
+            .where(AdminBrand.brand_id == data.brand_id)
+        ),
+        session
+    )).scalars().all()
+
+    for brand_admin_id in brand_admin_ids:
+        await publish_admin_rights_changed(redis_pool, brand_admin_id)
+
     return {
         "id": str(new_account.id),
         "username": new_account.username,
         "insta_id": new_account.insta_id,
         'is_active': new_account.is_active,
+        'brand_id': new_account.brand_id,
+        'platform': new_account.platform,
     }
 
 
@@ -104,9 +136,9 @@ async def get_accounts(admin: admin_dependency,
         .group_by(Account.id)
     )
 
-    if not is_main_admin:
+    if admin.account_ids is not None:
         query = query.where(
-            Account.id.in_(ID_LIST_FOR_PERMISSION),
+            Account.id.in_(admin.account_ids),
         )
 
     result = await execute_and_catch_db_error(session.execute(query),
@@ -126,6 +158,14 @@ async def get_accounts(admin: admin_dependency,
             'is_active': u.is_active,
             'thread_count': thread_count,
             'has_unread': has_unread,
+            'brand_id': u.brand_id,
+            'brand_name': u.brand.name,
+            'platform': u.platform,
+            'brand_is_active': u.brand.is_active,
+            # Считаем «и» на бэкенде, чтобы фронт не разошёлся с поллингом:
+            # тумблер рисуется по is_active, а «работает или молчит» — по
+            # effective_active.
+            'effective_active': bool(u.is_active and u.brand.is_active),
         }
         for u, thread_count, has_unread in users
     ]
@@ -149,15 +189,14 @@ async def create_coffee_scenario_photo(account_id: int,
     """
     admin_id, is_main_admin = admin
 
-    if not is_main_admin:
-        if account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                                detail='Dont have permissions')
+    if not admin.can_see_account(account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail='Dont have permissions')
 
     query = (
         select(Account)
         .options(
-            selectinload(Account.coffee_photos)
+            selectinload(Account.brand).selectinload(Brand.coffee_photos)
         )
         .where(
             Account.id == account_id,
@@ -176,7 +215,7 @@ async def create_coffee_scenario_photo(account_id: int,
                             detail='Account not found')
 
     photo_list = []
-    for photo in account.coffee_photos:
+    for photo in account.brand.coffee_photos:
         if photo.purpose == marker:
             photo.media_url = generate_valid_media_url(photo.media_url)
             photo_list.append(photo)
@@ -202,10 +241,9 @@ async def get_social_media_links(account_id: int,
     """
     admin_id, is_main_admin = admin
 
-    if not is_main_admin:
-        if account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                                detail='Dont have permissions')
+    if not admin.can_see_account(account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail='Dont have permissions')
 
     query = (
         select(
@@ -227,7 +265,7 @@ async def get_social_media_links(account_id: int,
 
     return {
         'account_id': account_id,
-        'social_media_links': normalize_social_links(account.social_media_links),
+        'social_media_links': normalize_social_links(account.brand.social_media_links),
     }
 
 
@@ -235,6 +273,100 @@ async def get_social_media_links(account_id: int,
 # @user_router.get("/accounts/{account_id}",
 #                  response_model=NewAccountSchema,
 #                  response_model_by_alias=False)
+@account_router.get("/brand_profiles",
+                    response_model=BrandProfilesSchema,
+                    response_model_by_alias=False)
+async def get_brand_profiles(account_id: int,
+                             admin: admin_dependency,
+                             session: session_dependency):
+    """Профили, уже привязанные к соседним ящикам того же бренда.
+
+    Нужна кнопке «подсадить существующий профиль» в диалоге привязки: чтобы
+    инстаграм и фейсбук одного бренда можно было посадить в один браузер, не
+    заводя второй профиль руками.
+
+    Только суперадмин — привязка профиля это управление, как и заведение
+    ящика.
+    """
+    if not admin.is_superadmin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail='Dont have permissions')
+
+    account = await session.get(Account, account_id)
+
+    if not account:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail='Account not found by given account_id')
+
+    siblings = (await execute_and_catch_db_error(
+        session.execute(
+            select(Account)
+            .where(
+                Account.brand_id == account.brand_id,
+                Account.id != account.id,
+                Account.folder_id.isnot(None),
+                Account.profile_id.isnot(None),
+            )
+            .order_by(Account.id)
+        ),
+        session
+    )).scalars().all()
+
+    # Группируем по профилю: на одном профиле может сидеть больше одного
+    # соседа, и фронту надо показать всех — оператор должен видеть, к кому
+    # именно подсаживается.
+    grouped: dict[tuple[str, str], list[Account]] = {}
+
+    for sibling in siblings:
+        grouped.setdefault((sibling.folder_id, sibling.profile_id),
+                           []).append(sibling)
+
+    profiles = []
+
+    for (folder_id, profile_id), holders in grouped.items():
+        same_platform = [h for h in holders if h.platform == account.platform]
+        is_current = (folder_id, profile_id) == (account.folder_id,
+                                                 account.profile_id)
+
+        if is_current:
+            can_share, reason = False, 'Already linked to this account'
+        elif same_platform:
+            can_share = False
+            reason = f'Profile already used by a {account.platform} account'
+        else:
+            can_share, reason = True, None
+
+        profiles.append({
+            'folder_id': folder_id,
+            'profile_id': profile_id,
+            'accounts': [{
+                'id': h.id,
+                'username': h.username,
+                'view_name': h.view_name,
+                'platform': h.platform,
+            } for h in holders],
+            'is_current': is_current,
+            'can_share': can_share,
+            'reason': reason,
+        })
+
+    current = None
+
+    if account.folder_id and account.profile_id:
+        current = {
+            'folder_id': account.folder_id,
+            'profile_id': account.profile_id,
+        }
+
+    return {
+        'account_id': account.id,
+        'brand_id': account.brand_id,
+        'platform': account.platform,
+        'current': current,
+        'profiles': profiles,
+    }
+
+
 @account_router.get("/{account_id}",
                  response_model=NewAccountSchema,
                  response_model_by_alias=False)
@@ -245,10 +377,9 @@ async def get_account_by_id(account_id: int,
 
     admin_id, is_main_admin = admin
 
-    if not is_main_admin:
-        if account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                                detail='Dont have permissions')
+    if not admin.can_see_account(account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail='Dont have permissions')
     
     query = (
         select(
@@ -275,8 +406,8 @@ async def get_account_by_id(account_id: int,
     if account:
         account: Account
 
-        if account.utc:
-            utc = {account.utc: utc_timezones.get(account.utc)}
+        if account.brand.utc:
+            utc = {account.brand.utc: utc_timezones.get(account.brand.utc)}
         else:
             utc = None
 
@@ -295,9 +426,15 @@ async def get_account_by_id(account_id: int,
             'thread_count': thread_count,
             'has_unread': has_unread,
             'has_error': -(account.has_error),
-            'information': account.information,
+            'information': account.brand.information,
             'folder_id': account.folder_id,
             'profile_id': account.profile_id,
+            'brand_id': account.brand_id,
+            'brand_name': account.brand.name,
+            'platform': account.platform,
+            'brand_is_active': account.brand.is_active,
+            'effective_active': bool(account.is_active
+                                     and account.brand.is_active),
         }
 
         return account_data
@@ -330,8 +467,16 @@ async def update_profile_data_by_account(data: UpdateProfileDataSchema,
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail='Account not found by given account_id')
     
+    # Профиль разрешено делить ящикам одного бренда: инстаграм и фейсбук
+    # одной персоны могут жить в одном браузере разными вкладками. Раньше
+    # любая занятость профиля запрещала привязку — именно это и мешало.
+    #
+    # Два ограничения остаются:
+    #   1. Чужой бренд — никогда. Это две разные персоны в одной сессии.
+    #   2. Та же площадка — никогда. Два инстаграма в одном браузерном
+    #      профиле не уживутся: вторая сессия выбьет первую.
     check_query = (
-        select(1)\
+        select(Account)
         .where(
             and_(
                 Account.folder_id == data.folder_id,
@@ -340,14 +485,25 @@ async def update_profile_data_by_account(data: UpdateProfileDataSchema,
             )
         )
     )
-    has_record_res = await execute_and_catch_db_error(session.execute(check_query),
-                                                      session)
-    
-    has_record = has_record_res.scalar_one_or_none()
-    
-    if has_record:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail='This profile link with another account already')
+    holders_res = await execute_and_catch_db_error(session.execute(check_query),
+                                                   session)
+
+    holders = holders_res.scalars().all()
+
+    foreign = [h for h in holders if h.brand_id != account.brand_id]
+
+    if foreign:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='This profile is linked to an account of another brand')
+
+    same_platform = [h for h in holders if h.platform == account.platform]
+
+    if same_platform:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'This profile is already used by a {account.platform} '
+                   f'account of this brand')
 
     account.folder_id = data.folder_id
     account.profile_id = data.profile_id
@@ -374,10 +530,9 @@ async def get_account_by_id(data: PatchAccountSchema,
                             session: session_dependency):
     admin_id, is_main_admin = admin
 
-    if not is_main_admin:
-        if data.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                                detail='Dont have permissions')
+    if not admin.can_see_account(data.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail='Dont have permissions')
 
     query = (
         select(
@@ -445,8 +600,8 @@ async def set_account_information(data: PatchInformationAccountSchema,
     
     has_edit = False
 
-    if account.information != data.information:
-        account.information = data.information
+    if account.brand.information != data.information:
+        account.brand.information = data.information
         has_edit = True
 
     if not has_edit:
@@ -467,10 +622,9 @@ async def set_photo_information(data: PatchPhotoAccountSchema,
                                 session: session_dependency):
     admin_id, is_main_admin = admin
 
-    if not is_main_admin:
-        if data.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                                detail='Dont have permissions')
+    if not admin.can_see_account(data.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail='Dont have permissions')
 
     query = (
         select(
@@ -506,10 +660,9 @@ async def set_view_name(data: PatchViewNameAccountSchema,
                         session: session_dependency):
     admin_id, is_main_admin = admin
 
-    if not is_main_admin:
-        if data.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                                detail='Dont have permissions')
+    if not admin.can_see_account(data.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail='Dont have permissions')
 
     query = (
         select(
@@ -545,10 +698,9 @@ async def set_view_name(data: PatchUtcZoneAccountSchema,
                         session: session_dependency):
     admin_id, is_main_admin = admin
 
-    if not is_main_admin:
-        if data.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                                detail='Dont have permissions')
+    if not admin.can_see_account(data.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail='Dont have permissions')
 
     query = (
         select(
@@ -570,14 +722,14 @@ async def set_view_name(data: PatchUtcZoneAccountSchema,
 
     # utc = utc_timezones.get(data.utc)
     
-    account.utc = data.utc
+    account.brand.utc = data.utc
 
     await execute_and_catch_db_error(session.commit(),
                                      session,
                                      with_rollback=True)
     return {
         'account_id': data.account_id,
-        'utc': account.utc,
+        'utc': account.brand.utc,
     }
 
 
@@ -587,10 +739,9 @@ async def edit_hidden_mark_by_account_id(data: PatchHiddenMarkAccountSchema,
                         session: session_dependency):
     admin_id, is_main_admin = admin
 
-    if not is_main_admin:
-        if data.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                                detail='Dont have permissions')
+    if not admin.can_see_account(data.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail='Dont have permissions')
 
     query = (
         select(
@@ -627,10 +778,9 @@ async def edit_hidden_mark_by_account_id(data: PatchHiddenMarkAccountSchema,
                         session: session_dependency):
     admin_id, is_main_admin = admin
 
-    if not is_main_admin:
-        if data.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                                detail='Dont have permissions')
+    if not admin.can_see_account(data.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail='Dont have permissions')
 
     query = (
         select(
@@ -667,10 +817,9 @@ async def create_coffee_scenario_photo(data: CreateCoffeeScenarioPhotoSchema,
                                        session: session_dependency):
     admin_id, is_main_admin = admin
 
-    if not is_main_admin:
-        if data.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                                detail='Dont have permissions')
+    if not admin.can_see_account(data.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail='Dont have permissions')
 
     query = (
         select(
@@ -692,7 +841,9 @@ async def create_coffee_scenario_photo(data: CreateCoffeeScenarioPhotoSchema,
     
     # account.photo_url = data.media_url
     insert_data = {
-        'account_id': data.account_id,
+        # Фото принадлежит бренду: одна библиотека на все площадки персоны.
+        # В теле запроса по-прежнему account_id — фронт не переписываем.
+        'brand_id': account.brand_id,
         'media_url': data.media_url,
         'purpose': data.purpose,
         'name': data.name,
@@ -723,10 +874,9 @@ async def create_coffee_home_photo(data: CreateCoffeeHomePhotoSchema,
                                        session: session_dependency):
     admin_id, is_main_admin = admin
 
-    if not is_main_admin:
-        if data.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                                detail='Dont have permissions')
+    if not admin.can_see_account(data.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail='Dont have permissions')
 
     query = (
         select(
@@ -748,7 +898,9 @@ async def create_coffee_home_photo(data: CreateCoffeeHomePhotoSchema,
     
     # account.photo_url = data.media_url
     insert_data = {
-        'account_id': data.account_id,
+        # Фото принадлежит бренду: одна библиотека на все площадки персоны.
+        # В теле запроса по-прежнему account_id — фронт не переписываем.
+        'brand_id': account.brand_id,
         'media_url': data.media_url,
         'purpose': data.purpose,
         'name': data.name,
@@ -813,10 +965,9 @@ async def set_social_media_links(data: EditSocialMediaLinksSchema,
     """
     admin_id, is_main_admin = admin
 
-    if not is_main_admin:
-        if data.account_id not in ID_LIST_FOR_PERMISSION:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                                detail='Dont have permissions')
+    if not admin.can_see_account(data.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail='Dont have permissions')
 
     query = (
         select(
@@ -836,7 +987,7 @@ async def set_social_media_links(data: EditSocialMediaLinksSchema,
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail='Account not found')
 
-    account.social_media_links = data.social_media_links
+    account.brand.social_media_links = data.social_media_links
 
     await execute_and_catch_db_error(session.commit(),
                                      session,
@@ -844,5 +995,5 @@ async def set_social_media_links(data: EditSocialMediaLinksSchema,
 
     return {
         'account_id': data.account_id,
-        'social_media_links': account.social_media_links,
+        'social_media_links': account.brand.social_media_links,
     }

@@ -78,6 +78,11 @@ else:
 
 MEDIA_PATH = os.environ.get('MEDIA_PATH')
 
+# Легаси: глобальный список id ящиков, общий для всех не-суперадминов.
+# Код прав его больше не читает — права лежат в admin_brands. Переменная
+# оставлена только ради бэкфилла в миграции a1c9e4b73f82: другого источника
+# истины о том, кому что было выдано, нет. После применения миграции её
+# можно убрать из окружения.
 ID_LIST_FOR_PERMISSION = os.environ.get('ID_LIST_FOR_PERMISSION')
 
 if ID_LIST_FOR_PERMISSION:
@@ -168,3 +173,5 @@ ABORT_SEND_ON_UPLOAD_FAILURE = os.environ.get(
 
 # Сколько ждать подтверждения отправки: композер очистился, вложение ушло.
 SEND_CONFIRM_TIMEOUT_MS = int(os.environ.get('SEND_CONFIRM_TIMEOUT_MS', 20_000))
+
+FB_SECURE_STORAGE_PIN = os.environ.get('FB_SECURE_STORAGE_PIN')
