@@ -72,7 +72,7 @@ async def test_arq(admin: admin_dependency,
 
     job = scheduler.add_job(background_task_wrapper,
                             trigger='interval',
-                            minutes=1,
+                            minutes=2,
                             id='start_polling_for_facebook_accounts',
                             jobstore='sqlalchemy',
                             coalesce=True,
