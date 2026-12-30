@@ -49,7 +49,10 @@ from utils.enums import (CoffeeStatusEnum, MessageStatusEnum, ThreadColorEnum, M
                          LinkStatusEnum, ScenarioKindEnum,
                          COFFEE_TERMINAL_STATUSES, LINK_TERMINAL_STATUSES)
 
-from utils.base import (dismiss_notifications_popup,
+from utils.base import (CDP_CONNECT_TIMEOUT_MS,
+                        CDP_KEYSTROKE_OVERHEAD_MS,
+                        TYPE_SLACK_MS,
+                        dismiss_notifications_popup,
                         generate_valid_media_url,
                         is_media_upload_response,
                         is_video_thumbnail_response,
@@ -1329,7 +1332,9 @@ async def test_playwright(account: Account,
 
     async with async_playwright() as p:
         try:
-            browser = await p.chromium.connect_over_cdp(f'http://{VISION_BROWSER_HOST}:{profile_port}')
+            browser = await p.chromium.connect_over_cdp(
+                f'http://{VISION_BROWSER_HOST}:{profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f"CONNECTED ON {profile_port} PORT")
         except Exception as ex:
             print(f'ERROR WITH TRY CONNECT TO BROWSER WITH {profile_port} PORT', ex)
@@ -1339,7 +1344,9 @@ async def test_playwright(account: Account,
             if not new_profile_port:
                 return
             
-            browser = await p.chromium.connect_over_cdp(f'http://{VISION_BROWSER_HOST}:{new_profile_port}')
+            browser = await p.chromium.connect_over_cdp(
+                f'http://{VISION_BROWSER_HOST}:{new_profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f"CONNECTED ON {profile_port} PORT")
         
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
@@ -1542,7 +1549,9 @@ async def parse_thread_playwright(account: Account,
 
     async with async_playwright() as p:
         try:
-            browser = await p.chromium.connect_over_cdp(f'http://{VISION_BROWSER_HOST}:{profile_port}')
+            browser = await p.chromium.connect_over_cdp(
+                f'http://{VISION_BROWSER_HOST}:{profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f"CONNECTED ON {profile_port} PORT")
         except Exception as ex:
             print(f'ERROR WITH TRY CONNECT TO BROWSER WITH {profile_port} PORT', ex)
@@ -1552,7 +1561,9 @@ async def parse_thread_playwright(account: Account,
             if not new_profile_port:
                 return
             
-            browser = await p.chromium.connect_over_cdp(f'http://{VISION_BROWSER_HOST}:{new_profile_port}')
+            browser = await p.chromium.connect_over_cdp(
+                f'http://{VISION_BROWSER_HOST}:{new_profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f"CONNECTED ON {profile_port} PORT")
 
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
@@ -1682,7 +1693,9 @@ async def parse_thread_list_playwright(account_id: int,
     request_message_received = asyncio.Event()
 
     async with async_playwright() as p:
-        browser = await p.chromium.connect_over_cdp(f'http://{VISION_BROWSER_HOST}:{profile_port}')
+        browser = await p.chromium.connect_over_cdp(
+            f'http://{VISION_BROWSER_HOST}:{profile_port}',
+            timeout=CDP_CONNECT_TIMEOUT_MS)
         print(f"CONNECTED ON {profile_port} PORT")
 
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
@@ -2005,6 +2018,16 @@ class MediaSendProbe:
         print(' --- конец сводки ---')
 
 
+def _typing_budget(length: int, char_delay: float) -> int:
+    """Сколько давать на посимвольный набор строки.
+
+    Накладные расходы на нажатие — четыре события по CDP туда и обратно —
+    в формуле, а не в надежде на постоянный запас. Та же формула у
+    фейсбучного пути.
+    """
+    return int(length * (char_delay + CDP_KEYSTROKE_OVERHEAD_MS)) + TYPE_SLACK_MS
+
+
 async def human_type_into(box, text: str):
     """Посимвольный ввод в локатор с задержкой между нажатиями.
 
@@ -2013,7 +2036,12 @@ async def human_type_into(box, text: str):
     текст не успевает допечататься за дефолтные 30 секунд Playwright.
     """
     char_delay = random.uniform(TYPING_DELAY_MIN_MS, TYPING_DELAY_MAX_MS)
-    type_timeout = int(len(text) * char_delay) + 5_000
+
+    # Задержка — только пауза между нажатиями, а каждое нажатие стоит ещё
+    # и кругового похода по CDP. Прежняя формула этого не учитывала, и на
+    # загруженном профиле бюджет сгорал посреди строки — у фейсбука это
+    # роняло отправку целиком.
+    type_timeout = _typing_budget(len(text), char_delay)
 
     await box.press_sequentially(text, delay=char_delay, timeout=type_timeout)
 
@@ -2068,7 +2096,9 @@ async def playwright_send_message(message: Message,
 
     async with async_playwright() as p:
         try:
-            browser = await p.chromium.connect_over_cdp(f'http://{VISION_BROWSER_HOST}:{profile_port}')
+            browser = await p.chromium.connect_over_cdp(
+                f'http://{VISION_BROWSER_HOST}:{profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f"CONNECTED ON {profile_port} PORT")
         except Exception as ex:
             print(f'ERROR WITH TRY CONNECT TO BROWSER WITH {profile_port} PORT', ex)
@@ -2078,7 +2108,9 @@ async def playwright_send_message(message: Message,
             if not new_profile_port:
                 return
             
-            browser = await p.chromium.connect_over_cdp(f'http://{VISION_BROWSER_HOST}:{new_profile_port}')
+            browser = await p.chromium.connect_over_cdp(
+                f'http://{VISION_BROWSER_HOST}:{new_profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f"CONNECTED ON {profile_port} PORT")
         
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
@@ -2351,7 +2383,8 @@ async def playwright_send_message(message: Message,
                     # await box.type(message_text, delay=random.uniform(30, 90))   # человеческий ввод
                     # await human_pause(0.4, 1.0)
                     char_delay = random.uniform(30, 90)
-                    type_timeout = int(len(message_text) * char_delay) + 5_000  # запас 15с
+                    type_timeout = _typing_budget(len(message_text),
+                                                  char_delay)
 
                     await box.press_sequentially(message_text, delay=char_delay, timeout=type_timeout)
                     await human_pause(0.4, 1.0)
@@ -3174,7 +3207,9 @@ async def parse_comment_notifications_playwright(account: Account,
 
     async with async_playwright() as p:
         try:
-            browser = await p.chromium.connect_over_cdp(f'http://{VISION_BROWSER_HOST}:{profile_port}')
+            browser = await p.chromium.connect_over_cdp(
+                f'http://{VISION_BROWSER_HOST}:{profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f"CONNECTED ON {profile_port} PORT")
         except Exception as ex:
             print(f'ERROR WITH TRY CONNECT TO BROWSER WITH {profile_port} PORT', ex)
@@ -3182,7 +3217,9 @@ async def parse_comment_notifications_playwright(account: Account,
                                                           account.profile_id)
             if not new_profile_port:
                 return
-            browser = await p.chromium.connect_over_cdp(f'http://{VISION_BROWSER_HOST}:{new_profile_port}')
+            browser = await p.chromium.connect_over_cdp(
+                f'http://{VISION_BROWSER_HOST}:{new_profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f"CONNECTED ON {new_profile_port} PORT")
 
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
@@ -3298,7 +3335,7 @@ async def type_and_post_comment(page, text: str) -> bool:
     await human_pause(0.3, 0.7)
 
     char_delay = random.uniform(40, 100)
-    type_timeout = int(len(text) * char_delay) + 5_000
+    type_timeout = _typing_budget(len(text), char_delay)
     await box.press_sequentially(text, delay=char_delay, timeout=type_timeout)
     await human_pause(0.5, 1.2)
 
@@ -3467,7 +3504,7 @@ async def send_dm_text(page, message_text: str) -> bool:
     await human_pause(0.3, 0.7)
 
     char_delay = random.uniform(30, 90)
-    type_timeout = int(len(message_text) * char_delay) + 5_000
+    type_timeout = _typing_budget(len(message_text), char_delay)
     await box.press_sequentially(message_text, delay=char_delay, timeout=type_timeout)
     await human_pause(0.4, 1.0)
 
@@ -3542,7 +3579,9 @@ async def answer_to_comment_under_post_and_to_dm(comment: CommentNotification,
                                                  _session: AsyncSession):
     async with async_playwright() as p:
         try:
-            browser = await p.chromium.connect_over_cdp(f'http://{VISION_BROWSER_HOST}:{profile_port}')
+            browser = await p.chromium.connect_over_cdp(
+                f'http://{VISION_BROWSER_HOST}:{profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f"CONNECTED ON {profile_port} PORT")
         except Exception as ex:
             print(f'ERROR WITH TRY CONNECT TO BROWSER WITH {profile_port} PORT', ex)
@@ -3550,7 +3589,9 @@ async def answer_to_comment_under_post_and_to_dm(comment: CommentNotification,
                                                           comment.account.profile_id)
             if not new_profile_port:
                 return
-            browser = await p.chromium.connect_over_cdp(f'http://{VISION_BROWSER_HOST}:{new_profile_port}')
+            browser = await p.chromium.connect_over_cdp(
+                f'http://{VISION_BROWSER_HOST}:{new_profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f"CONNECTED ON {new_profile_port} PORT")
 
         context = browser.contexts[0] if browser.contexts else await browser.new_context()

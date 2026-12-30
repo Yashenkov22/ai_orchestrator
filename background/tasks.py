@@ -635,6 +635,14 @@ async def send_message_to_thread(cxt,
 
     except Exception as ex:
         print('ERROR WITH TRY SEND MESSAGE', ex)
+
+        # Ошибку обязательно пробросить. Пока она здесь гасилась, arq
+        # считал задачу выполненной: max_tries не тратились, повтора не
+        # было, сообщение оставалось в базе нетронутым, а фронт уже получил
+        # событие о смене статуса. Отправки молча пропадали — именно так
+        # выглядел заклинивший профиль, на котором подключение по CDP
+        # отваливалось по таймауту.
+        raise
     finally:
         try:
             # release_lock(account_id, message.thread_id, available_lock)

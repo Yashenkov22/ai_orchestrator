@@ -27,7 +27,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from playwright.async_api import async_playwright, Page, TimeoutError as PlaywrightTimeoutError
 
-from config import MEDIA_PATH, VISION_BROWSER_HOST, FB_SECURE_STORAGE_PIN
+from config import (FB_SECURE_STORAGE_PIN,
+                    MEDIA_PATH,
+                    TYPING_DELAY_MAX_MS,
+                    TYPING_DELAY_MIN_MS,
+                    VISION_BROWSER_HOST)
 from db.base import Account, InstaUser, Message, Thread
 from db.queries import (check_insta_user,
                         check_thread_in_db,
@@ -40,7 +44,10 @@ from db.queries import (check_insta_user,
 from background.base import (PROFILE_TAB_LIMIT,
                              acquire_tab_slot,
                              release_tab_slot)
-from utils.base import try_get_profile_port
+from utils.base import (CDP_CONNECT_TIMEOUT_MS,
+                        CDP_KEYSTROKE_OVERHEAD_MS,
+                        TYPE_SLACK_MS,
+                        try_get_profile_port)
 from utils.enums import MessageStatusEnum, MessageTypeEnum, PlatformEnum
 from websocket.redis_listener import publish_event
 
@@ -1522,7 +1529,8 @@ async def parse_facebook_account(account: Account,
     async with async_playwright() as p:
         try:
             browser = await p.chromium.connect_over_cdp(
-                f'http://{VISION_BROWSER_HOST}:{profile_port}')
+                f'http://{VISION_BROWSER_HOST}:{profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f'[fb] CONNECTED ON {profile_port} PORT')
         except Exception as ex:
             print(f'[fb] ERROR WITH TRY CONNECT TO BROWSER WITH {profile_port} PORT', ex)
@@ -1532,7 +1540,8 @@ async def parse_facebook_account(account: Account,
                 return {'error': 'no port'}
 
             browser = await p.chromium.connect_over_cdp(
-                f'http://{VISION_BROWSER_HOST}:{new_profile_port}')
+                f'http://{VISION_BROWSER_HOST}:{new_profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f'[fb] CONNECTED ON {new_profile_port} PORT')
 
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
@@ -1598,7 +1607,8 @@ async def parse_facebook_thread(account: Account,
     async with async_playwright() as p:
         try:
             browser = await p.chromium.connect_over_cdp(
-                f'http://{VISION_BROWSER_HOST}:{profile_port}')
+                f'http://{VISION_BROWSER_HOST}:{profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f'[fb] CONNECTED ON {profile_port} PORT')
         except Exception as ex:
             print(f'[fb] ERROR WITH TRY CONNECT TO BROWSER WITH {profile_port} PORT', ex)
@@ -1608,7 +1618,8 @@ async def parse_facebook_thread(account: Account,
                 return {'error': 'no port'}
 
             browser = await p.chromium.connect_over_cdp(
-                f'http://{VISION_BROWSER_HOST}:{new_profile_port}')
+                f'http://{VISION_BROWSER_HOST}:{new_profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f'[fb] CONNECTED ON {new_profile_port} PORT')
 
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
@@ -1691,6 +1702,9 @@ ATTACH_SENT_WAIT_MS = 60000
 
 # Сколько даём разметке перестроиться после снятия карточки предпросмотра.
 LINK_PREVIEW_DROP_WAIT_MS = 600
+
+# Сколько ждём, пока опустевшее поле ввода перерисуется.
+COMPOSER_CLEAR_WAIT_MS = 300
 
 # Сколько ждём, пока у отправленного сообщения появится идентификатор.
 # Мессенджер рисует своё сообщение сразу, а `data-message-id` проставляет,
@@ -1847,6 +1861,69 @@ async def _drop_link_preview(page) -> bool:
     return True
 
 
+def _typing_budget(length: int, char_delay: float) -> int:
+    """Сколько давать на посимвольный набор строки.
+
+    Считалось `длина * задержка + 5 секунд`, и этого не хватало. Задержка
+    — только пауза МЕЖДУ нажатиями, а каждое нажатие само по себе стоит
+    кругового похода по CDP: четыре события (keydown, keypress, input,
+    keyup) туда и обратно. На загруженном профиле это добавляет к символу
+    столько же, сколько сама задержка, если не больше.
+
+    На проде это выглядело так: `Timeout 7155ms exceeded` на строке в
+    шестьдесят пять символов — ровно `65 * 33 + 5000`, то есть бюджет был
+    выбран впритык и сгорел на накладных расходах, хотя композер нашёлся и
+    текст уже набирался.
+
+    Поэтому накладные расходы теперь в формуле, а не в надежде на запас.
+    """
+    return int(length * (char_delay + CDP_KEYSTROKE_OVERHEAD_MS)) + TYPE_SLACK_MS
+
+
+async def _clear_composer(page, box) -> bool:
+    """Опустошает поле ввода, если в нём что-то осталось.
+
+    Мессенджер хранит черновик переписки: недописанный текст переживает
+    уход со страницы и ждёт в поле при следующем заходе. Пока ошибка
+    отправки гасилась, это было незаметно — повтора не было. Теперь
+    неудача пробрасывается, arq повторяет задачу, и недобитый черновик
+    прошлой попытки оказался бы впереди нового текста: собеседник получил
+    бы склейку из обрывка и целого сообщения.
+    """
+    try:
+        current = (await box.inner_text()).strip()
+    except Exception as ex:
+        print(f'  [fb] черновик прочитать не вышло: {ex}')
+        return False
+
+    if not current:
+        return False
+
+    print(f'  [fb] в поле остался черновик ({len(current)} симв.), убираю')
+
+    await box.click()
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.keyboard.press('Delete')
+    await page.wait_for_timeout(COMPOSER_CLEAR_WAIT_MS)
+
+    return True
+
+
+async def _insert_multiline(page, text: str):
+    """Вставляет текст целиком, без посимвольного набора.
+
+    Запасной путь: потерять отправку хуже, чем отправить её не так
+    по-человечески. Переносы по-прежнему Shift+Enter, иначе Enter внутри
+    текста разорвёт его на отдельные сообщения.
+    """
+    for index, line in enumerate(text.split('\n')):
+        if index:
+            await page.keyboard.press('Shift+Enter')
+
+        if line:
+            await page.keyboard.insert_text(line)
+
+
 async def _type_multiline(page,
                           box,
                           text: str):
@@ -1862,19 +1939,28 @@ async def _type_multiline(page,
     """
     lines = text.split('\n')
 
-    for index, line in enumerate(lines):
-        if index:
-            await page.keyboard.press('Shift+Enter')
+    try:
+        for index, line in enumerate(lines):
+            if index:
+                await page.keyboard.press('Shift+Enter')
 
-        if not line:
-            continue
+            if not line:
+                continue
 
-        char_delay = random.uniform(30, 90)
+            char_delay = random.uniform(TYPING_DELAY_MIN_MS,
+                                        TYPING_DELAY_MAX_MS)
 
-        await box.press_sequentially(
-            line,
-            delay=char_delay,
-            timeout=int(len(line) * char_delay) + 5_000)
+            await box.press_sequentially(
+                line,
+                delay=char_delay,
+                timeout=_typing_budget(len(line), char_delay))
+    except Exception as ex:
+        # Набранное к этому моменту надо убрать: вставка допишется к
+        # обрывку, и уйдёт текст с удвоенным началом.
+        print(f'  [fb] посимвольный ввод не дался ({ex}), вставляю целиком')
+
+        await _clear_composer(page, box)
+        await _insert_multiline(page, text)
 
 
 async def _find_sent_message_id(page,
@@ -2044,7 +2130,8 @@ async def send_facebook_message(message: Message,
     async with async_playwright() as p:
         try:
             browser = await p.chromium.connect_over_cdp(
-                f'http://{VISION_BROWSER_HOST}:{profile_port}')
+                f'http://{VISION_BROWSER_HOST}:{profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f'[fb] CONNECTED ON {profile_port} PORT')
         except Exception as ex:
             print(f'[fb] ERROR WITH TRY CONNECT TO BROWSER WITH {profile_port} PORT', ex)
@@ -2054,7 +2141,8 @@ async def send_facebook_message(message: Message,
                 return False
 
             browser = await p.chromium.connect_over_cdp(
-                f'http://{VISION_BROWSER_HOST}:{new_profile_port}')
+                f'http://{VISION_BROWSER_HOST}:{new_profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f'[fb] CONNECTED ON {new_profile_port} PORT')
 
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
@@ -2108,6 +2196,10 @@ async def send_facebook_message(message: Message,
 
             known = await get_thread_message_ids(thread.id,
                                                  session)
+
+            # До вложений: чистим только текст, и пока в поле ещё нет
+            # прикреплённого файла, которого выделение могло бы коснуться.
+            await _clear_composer(page, await _composer(page))
 
             # Файлы прикладываем до подписи, как в инстаграмном пути:
             # композер перерисовывается, принимая вложение, и набранный

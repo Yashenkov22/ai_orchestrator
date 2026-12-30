@@ -25,6 +25,28 @@ from db.base import Message
 
 INSTA_URL_PREFIX = 'https://www.instagram.com/'
 
+# Сколько ждём отклика от браузера профиля при подключении по CDP.
+#
+# Своего значения playwright тут не просит, а его собственное —
+# DEFAULT_PLAYWRIGHT_LAUNCH_TIMEOUT_IN_MILLISECONDS, то есть три минуты.
+# Для запуска браузера это разумно, для подключения к уже работающему —
+# нет: заклинивший профиль принимает сокет девтулзов и молчит, и задача
+# стоит три минуты, а с перезапросом порта — шесть. У воркера отправки
+# max_jobs = 10, так что десяток задач могут висеть впустую. Живой
+# профиль отвечает за доли секунды, мёртвый не ответит и за час, так что
+# сорока пяти секунд хватает с запасом, а цена ошибки падает в четыре
+# раза.
+CDP_CONNECT_TIMEOUT_MS = 45_000
+
+# Во сколько обходится одно нажатие клавиши сверх задержки между ними:
+# keydown, keypress, input и keyup идут по CDP туда и обратно. Нужны при
+# расчёте бюджета на посимвольный набор: задержка — это пауза МЕЖДУ
+# нажатиями, а не их полная стоимость.
+CDP_KEYSTROKE_OVERHEAD_MS = 60
+
+# Постоянная добавка к тому же бюджету: фокус, перерисовка, первый отклик.
+TYPE_SLACK_MS = 10_000
+
 # PREFIX_SYSTEM_PROMPT = 'Загружаю тебе полное описания личности. Теперь ты - эта личность. Думай как она, отвечай как она. Ни в коем случае не выдавай, что ты ИИ!!!'
 PREFIX_SYSTEM_PROMPT = 'I am uploading a complete personality profile to you. You are now that person. Think like them and respond like them. Under no circumstances should you reveal that you are an AI.'
 
@@ -417,7 +439,9 @@ async def cleanup_pages(context):
 
 async def try_connect_to_main_instagram_page(profile_port: int):
         async with async_playwright() as p:
-            browser = await p.chromium.connect_over_cdp(f'http://{VISION_BROWSER_HOST}:{profile_port}')
+            browser = await p.chromium.connect_over_cdp(
+                f'http://{VISION_BROWSER_HOST}:{profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f"CONNECTED ON {profile_port} PORT")
 
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
@@ -477,7 +501,9 @@ async def reject_request_chat(page, thread_url: str):
 async def try_block_thread(profile_port: int,
                            thread_url: str):
         async with async_playwright() as p:
-            browser = await p.chromium.connect_over_cdp(f'http://{VISION_BROWSER_HOST}:{profile_port}')
+            browser = await p.chromium.connect_over_cdp(
+                f'http://{VISION_BROWSER_HOST}:{profile_port}',
+                timeout=CDP_CONNECT_TIMEOUT_MS)
             print(f"CONNECTED ON {profile_port} PORT")
 
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
