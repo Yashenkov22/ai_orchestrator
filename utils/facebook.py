@@ -559,6 +559,28 @@ async def _enqueue_thread_parse(redis_pool: ArqRedis,
     await asyncio.sleep(0.5)
 
 
+def _sync_thread_url_kind(thread: Thread,
+                          row: dict) -> bool:
+    """Переписывает вид ссылки чата тем, что сейчас отдал список.
+
+    Нужно не только ради переезда чата между видами (такого мы не видели),
+    а ради тредов, заведённых до появления признака: им при миграции
+    проставлено True, и групповым это неверно. Первый же проход списка их
+    поправит.
+    """
+    is_e2ee = row.get('is_e2ee')
+
+    if is_e2ee is None or thread.is_e2ee == is_e2ee:
+        return False
+
+    print(f'  [fb] чат {thread.thread_id}: вид ссылки '
+          f'{thread.is_e2ee} -> {is_e2ee}')
+
+    thread.is_e2ee = is_e2ee
+
+    return True
+
+
 def _sync_interlocutor_name(thread: Thread,
                             name: str | None) -> bool:
     """Переписывает имя собеседника тем, что сейчас на странице.
@@ -635,6 +657,9 @@ async def process_fb_threads(threads: list[dict],
                                        thread.get('username')):
                 changed = True
 
+            if _sync_thread_url_kind(current_thread, thread):
+                changed = True
+
             if _needs_message_parse(current_thread,
                                     thread):
                 # Превью запоминаем здесь, а не после удачного разбора:
@@ -668,6 +693,7 @@ async def process_fb_threads(threads: list[dict],
             'platform_type': account.platform,
             'insta_user_id': insta_user.id,
             'thread_id': thread_id,
+            'is_e2ee': thread.get('is_e2ee', True),
             'timestamp_last_seen_message': None,
             'is_unread': thread.get('unread'),
             'is_approved': True,
@@ -728,6 +754,25 @@ async def process_fb_threads(threads: list[dict],
 # сообщений совпадают. Берём короткую: она не зависит от того, шифрованный
 # чат или нет.
 THREAD_URL = f'{FB_HOST}/messages/t/{{thread_id}}/'
+THREAD_URL_E2EE = f'{FB_HOST}/messages/e2ee/t/{{thread_id}}/'
+
+
+def thread_url(thread_id: str,
+               is_e2ee: bool = True) -> str:
+    """Адрес переписки: с `/e2ee/` в пути или без него.
+
+    Выбор не косметический. На боевом ящике личная переписка, открытая без
+    `e2ee`, не отрисовывалась совсем: список чатов на месте, панель справа
+    пустая, и так все двенадцать кругов ожидания. Тот же чат с `e2ee`
+    отдавал свои восемь сообщений. Групповым, наоборот, список даёт ссылку
+    без `e2ee`.
+
+    Признак берётся с треда (`Thread.is_e2ee`), а туда попадает из ссылки,
+    которую отдал список.
+    """
+    template = THREAD_URL_E2EE if is_e2ee else THREAD_URL
+
+    return template.format(thread_id=thread_id)
 
 MESSAGES_WAIT_ROUNDS = 12
 MESSAGES_WAIT_STEP_MS = 1500
@@ -1260,9 +1305,10 @@ async def _apply_media(page,
 
 async def collect_thread_messages(page,
                                   thread_id: str,
-                                  with_scroll: bool = False) -> list[dict]:
+                                  with_scroll: bool = False,
+                                  is_e2ee: bool = True) -> list[dict]:
     """Открывает чат и снимает с него строки сообщений."""
-    await page.goto(THREAD_URL.format(thread_id=thread_id),
+    await page.goto(thread_url(thread_id, is_e2ee),
                     wait_until='domcontentloaded')
 
     rows = []
@@ -1557,7 +1603,8 @@ async def parse_facebook_thread(account: Account,
                 rows = await collect_thread_messages(
                     page,
                     thread.thread_id,
-                    with_scroll=thread.timestamp_last_seen_message is None)
+                    with_scroll=thread.timestamp_last_seen_message is None,
+                    is_e2ee=thread.is_e2ee)
             except HistoryNotRestored as ex:
                 print(f'[fb] чат {thread.thread_id}: {ex}. Разбор пропущен — '
                       f'нужно ввести PIN-код в самом профиле')
@@ -1605,6 +1652,9 @@ ATTACH_WAIT_MS = 30000
 # Сколько ждём, пока вложение уйдёт из композера после Enter.
 ATTACH_SENT_WAIT_MS = 60000
 
+# Сколько даём разметке перестроиться после снятия карточки предпросмотра.
+LINK_PREVIEW_DROP_WAIT_MS = 600
+
 # Сколько ждём, пока у отправленного сообщения появится идентификатор.
 # Мессенджер рисует своё сообщение сразу, а `data-message-id` проставляет,
 # когда отправку подтвердит сервер.
@@ -1634,6 +1684,58 @@ _ATTACHMENTS_GONE_JS = r"""
 (names) => names.every(name =>
   !Array.from(document.querySelectorAll('[role="button"][aria-label]'))
     .some(b => (b.getAttribute('aria-label') || '').includes(name)));
+"""
+
+# Ссылка в тексте поднимает над композером карточку предпросмотра, и вместе
+# с приложенной картинкой мессенджер её не отправляет: Enter забирает
+# картинку, а текст с карточкой молча пропадает. Композер при этом
+# очищается, так что отправка выглядит удавшейся — в базе сообщение с
+# текстом, в переписке одно фото. Проверено на живом чате: текст к моменту
+# Enter в поле лежит целиком, а в ленту приходит только картинка.
+#
+# Поэтому перед отправкой с вложением карточку снимаем. Одна она не мешает:
+# без картинки сообщение со ссылкой уходит как надо.
+#
+# Кнопка ищется сначала по подписи, потом по размеру. Подпись локализована
+# («Remove link preview from message»), а размер — нет: в композере это
+# единственная кнопка мельче 20 пикселей, остальные 24, 36 и 48. Кнопку
+# снятия вложения отличаем по имени файла в подписи, оно не переводится.
+_DROP_LINK_PREVIEW_JS = r"""
+() => {
+  const box = document.querySelector('div[role="textbox"][data-lexical-editor="true"]')
+            || document.querySelector('div[role="textbox"]');
+  if (!box) return {found: false, why: 'нет композера'};
+
+  let root = box.parentElement;
+  for (let i = 0; i < 8 && root && root.parentElement; i++) root = root.parentElement;
+  if (!root) return {found: false, why: 'нет контейнера композера'};
+
+  const marks = ['link preview', 'предпросмотр ссылки',
+                 'предварительный просмотр ссылки'];
+
+  const buttons = Array.from(root.querySelectorAll('[role="button"]'));
+
+  let hit = buttons.find(b => {
+    const label = (b.getAttribute('aria-label') || '').toLowerCase();
+    return marks.some(m => label.includes(m));
+  });
+
+  if (!hit) {
+    hit = buttons.find(b => {
+      const label = b.getAttribute('aria-label') || '';
+      if (/\.(jpe?g|png|gif|webp|mp4|mov|heic)/i.test(label)) return false;
+      const r = b.getBoundingClientRect();
+      return r.width > 0 && r.width <= 20 && r.height <= 20;
+    });
+  }
+
+  if (!hit) return {found: false, why: 'кнопки не видно'};
+
+  const label = hit.getAttribute('aria-label') || '';
+  hit.click();
+
+  return {found: true, label: label};
+}
 """
 
 
@@ -1683,6 +1785,29 @@ async def _wait_attachments_sent(page,
         print(f'  [fb] вложения {names} не ушли из композера за '
               f'{ATTACH_SENT_WAIT_MS} мс: {ex}')
         return False
+
+
+async def _drop_link_preview(page) -> bool:
+    """Снимает карточку предпросмотра ссылки, если она поднялась.
+
+    Зовётся только когда к сообщению приложен файл: вдвоём с картинкой
+    карточка отправку текста отменяет. Возвращает, пришлось ли снимать.
+    """
+    try:
+        result = await page.evaluate(_DROP_LINK_PREVIEW_JS)
+    except Exception as ex:
+        print(f'  [fb] предпросмотр ссылки снять не вышло: {ex}')
+        return False
+
+    if not result.get('found'):
+        return False
+
+    print(f"  [fb] снял карточку предпросмотра ссылки "
+          f"({result.get('label')!r}) — с вложением она отменяет текст")
+
+    await page.wait_for_timeout(LINK_PREVIEW_DROP_WAIT_MS)
+
+    return True
 
 
 async def _type_multiline(page,
@@ -1750,7 +1875,7 @@ async def _find_sent_message_id(page,
             rows = await page.evaluate(_THREAD_MESSAGES_JS)
         except Exception as ex:
             print(f'  [fb] не смогли поискать своё сообщение: {ex}')
-            return None
+            return None, []
 
         fresh = [row for row in rows
                  if row.get('message_id')
@@ -1918,7 +2043,7 @@ async def send_facebook_message(message: Message,
         sibling_rows = []
 
         try:
-            await page.goto(THREAD_URL.format(thread_id=thread.thread_id),
+            await page.goto(thread_url(thread.thread_id, thread.is_e2ee),
                             wait_until='domcontentloaded')
 
             try:
@@ -1946,6 +2071,11 @@ async def send_facebook_message(message: Message,
 
             if text:
                 await _type_multiline(page, box, text)
+
+            # Только при вложении: без него карточка не мешает, а ссылка с
+            # предпросмотром выглядит живее.
+            if text and paths:
+                await _drop_link_preview(page)
 
             await asyncio.sleep(random.uniform(0.4, 1.0))
             await page.keyboard.press('Enter')
