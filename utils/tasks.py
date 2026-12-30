@@ -31,6 +31,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from playwright.async_api import async_playwright
 
+from background.base import (PROFILE_TAB_LIMIT,
+                             acquire_tab_slot,
+                             release_tab_slot)
 from background.base import acquire_task_lock
 from db.queries import (check_insta_user, check_new_messages_in_thread,
                         check_thread_in_db, get_N_last_messages, get_all_threads_by_account, get_comment_notification_by_id, get_last_non_text_message_by_thread_id, get_message_count_after_last_message_id, get_message_only_by_id, get_new_thread_messages, get_thread_by_id,
@@ -1341,10 +1344,22 @@ async def test_playwright(account: Account,
         
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
 
-        if len(context.pages) >= 6:
+        # Слот под вкладку занимается, а не просто считается: проверка по
+        # len(context.pages) ничего не резервировала, и задачи одного
+        # воркера проходили её все разом. Счётчик общий с фейсбучным путём
+        # — профиль-то один.
+        tab_slot = acquire_tab_slot(folder_id, profile_id)
+
+        if not tab_slot:
+            print(f' -> свободных вкладок в профиле нет '
+                  f'(потолок {PROFILE_TAB_LIMIT}), откладываю разбор ящика')
             raise Retry(defer=5)
 
-        page = await context.new_page()
+        try:
+            page = await context.new_page()
+        except Exception:
+            release_tab_slot(folder_id, profile_id, tab_slot)
+            raise
 
         async def on_response(response):
                     pagination_counter = 0
@@ -1499,6 +1514,8 @@ async def test_playwright(account: Account,
             except Exception as ex:
                 print('ERROR WITH CLOSE PAGE',ex)
 
+            release_tab_slot(folder_id, profile_id, tab_slot)
+
 
 async def scroll_and_collect(page,
                              thread_key,
@@ -1541,10 +1558,23 @@ async def parse_thread_playwright(account: Account,
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
         # context = await browser.new_context()
 
-        if len(context.pages) >= 6:
+        # Слот под вкладку занимается, а не просто считается: проверка по
+        # len(context.pages) ничего не резервировала, и задачи одного
+        # воркера проходили её все разом. Счётчик общий с фейсбучным путём
+        # — профиль-то один.
+        tab_slot = acquire_tab_slot(account.folder_id,
+                                    account.profile_id)
+
+        if not tab_slot:
+            print(f' -> свободных вкладок в профиле нет '
+                  f'(потолок {PROFILE_TAB_LIMIT}), откладываю разбор чата')
             raise Retry(defer=25)
 
-        detail_thread_page = await context.new_page()
+        try:
+            detail_thread_page = await context.new_page()
+        except Exception:
+            release_tab_slot(account.folder_id, account.profile_id, tab_slot)
+            raise
 
         async def on_response(response):
             req = response.request
@@ -1637,6 +1667,8 @@ async def parse_thread_playwright(account: Account,
                 await asyncio.sleep(1)
             except Exception as ex:
                 print(' -> ERROR WITH TRY CLOSE PAGE IN FINNALY BLOCK', ex)
+
+            release_tab_slot(account.folder_id, account.profile_id, tab_slot)
 
 
 async def parse_thread_list_playwright(account_id: int,
@@ -2051,8 +2083,17 @@ async def playwright_send_message(message: Message,
         
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
         
-        # value for limit page count in one time
-        if len(context.pages) >= 6:
+        # Слот под вкладку занимается, а не просто считается: проверка по
+        # len(context.pages) ничего не резервировала, и задачи одного
+        # воркера проходили её все разом. Счётчик общий на профиль, так что
+        # отправка и разбор друг друга видят.
+        tab_slot = acquire_tab_slot(folder_id, profile_id)
+
+        if not tab_slot:
+            print(f' -> свободных вкладок в профиле нет '
+                  f'(потолок {PROFILE_TAB_LIMIT}), откладываю отправку '
+                  f'сообщения {message.id}')
+
             payload = {
                 'thread_id': message.thread_id,
             }
@@ -2069,9 +2110,13 @@ async def playwright_send_message(message: Message,
                                 account_id=message.thread.account_id)
             
             raise Retry(defer=15)
-        
+
         # context = await browser.new_context()
-        thread_for_send_message_page = await context.new_page()
+        try:
+            thread_for_send_message_page = await context.new_page()
+        except Exception:
+            release_tab_slot(folder_id, profile_id, tab_slot)
+            raise
 
         async def on_response(response):
             req = response.request
@@ -2331,6 +2376,8 @@ async def playwright_send_message(message: Message,
             await asyncio.sleep(2)
             await thread_for_send_message_page.close()
             await asyncio.sleep(1)
+
+            release_tab_slot(folder_id, profile_id, tab_slot)
         
         if send_success:
             msg = await get_message_only_by_id(message.id,

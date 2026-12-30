@@ -1,4 +1,5 @@
 import redis
+import time
 import uuid
 
 from arq import create_pool
@@ -106,3 +107,95 @@ def release_task_lock(key, lock_value):
     end
     """
     redis_client.eval(lua, 1, key, lock_value)
+
+# ------------------------------------------------------- слоты вкладок ----
+
+# Сколько вкладок одновременно открываем в одном профиле.
+#
+# Шесть — то же число, что стояло в разрозненных проверках по коду, только
+# теперь оно одно на всех.
+PROFILE_TAB_LIMIT = 6
+
+# Сколько живёт занятый слот, если его забыли отдать.
+#
+# Отдаётся слот в `finally`, но процесс может умереть между открытием
+# вкладки и возвратом — и тогда слот остался бы занят навсегда, а профиль
+# встал. Потолок берём с запасом от самой долгой работы со страницей:
+# `job_timeout` у воркеров 900 секунд, столько же держим и слот.
+PROFILE_TAB_SLOT_TTL = 900
+
+profile_tabs_key = "lock:profile_tabs:{folder_id}:{profile_id}"
+
+# Занять слот под вкладку.
+#
+# Проверка и занятие — одной лua-командой, и это главное. Прежняя проверка
+# (`if len(context.pages) >= 6`) ничего не занимала: у воркера разбора
+# `max_jobs = 20`, двадцать задач стартуют вместе, все читают счётчик до
+# того, как появится первая вкладка, и все его проходят. В профиле
+# открывалось полтора десятка вкладок вместо шести.
+#
+# Держатели лежат в sorted set: значение — токен слота, вес — время
+# занятия. Протухшие отсеиваются по весу на каждом заходе, поэтому упавший
+# воркер блокирует профиль не дольше TTL.
+_ACQUIRE_TAB_SLOT_LUA = """
+redis.call("zremrangebyscore", KEYS[1], "-inf", ARGV[1])
+if redis.call("zcard", KEYS[1]) >= tonumber(ARGV[2]) then
+    return 0
+end
+redis.call("zadd", KEYS[1], ARGV[3], ARGV[4])
+redis.call("expire", KEYS[1], ARGV[5])
+return 1
+"""
+
+
+def acquire_tab_slot(folder_id,
+                     profile_id,
+                     limit=PROFILE_TAB_LIMIT,
+                     ttl=PROFILE_TAB_SLOT_TTL):
+    """Занимает слот под вкладку в профиле. Возвращает токен или None.
+
+    Токен нужно вернуть `release_tab_slot` в `finally`, рядом с закрытием
+    вкладки.
+    """
+    now = time.time()
+
+    token = str(uuid.uuid4())
+
+    _key = profile_tabs_key.format(**{'folder_id': folder_id,
+                                      'profile_id': profile_id})
+
+    acquired = redis_client.eval(_ACQUIRE_TAB_SLOT_LUA,
+                                 1,
+                                 _key,
+                                 now - ttl,
+                                 limit,
+                                 now,
+                                 token,
+                                 ttl)
+
+    return token if acquired else None
+
+
+def release_tab_slot(folder_id,
+                     profile_id,
+                     token):
+    """Отдаёт слот. Чужой токен ничего не делает."""
+    if not token:
+        return
+
+    _key = profile_tabs_key.format(**{'folder_id': folder_id,
+                                      'profile_id': profile_id})
+
+    redis_client.zrem(_key, token)
+
+
+def count_tab_slots(folder_id,
+                    profile_id,
+                    ttl=PROFILE_TAB_SLOT_TTL):
+    """Сколько слотов профиля занято сейчас. Для диагностики."""
+    _key = profile_tabs_key.format(**{'folder_id': folder_id,
+                                      'profile_id': profile_id})
+
+    redis_client.zremrangebyscore(_key, '-inf', time.time() - ttl)
+
+    return redis_client.zcard(_key)

@@ -37,6 +37,9 @@ from db.queries import (check_insta_user,
                         get_thread_message_ids,
                         try_add_insta_user,
                         try_add_new_thread)
+from background.base import (PROFILE_TAB_LIMIT,
+                             acquire_tab_slot,
+                             release_tab_slot)
 from utils.base import try_get_profile_port
 from utils.enums import MessageStatusEnum, MessageTypeEnum, PlatformEnum
 from websocket.redis_listener import publish_event
@@ -1534,10 +1537,25 @@ async def parse_facebook_account(account: Account,
 
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
 
-        if len(context.pages) >= 6:
+        # Слот под вкладку занимается, а не просто считается. Прежняя
+        # проверка `len(context.pages) >= 6` ничего не резервировала: у
+        # воркера разбора max_jobs = 20, задачи стартуют вместе, все читают
+        # счётчик до того, как появится первая вкладка, и все его проходят.
+        # В профиле открывалось полтора десятка вкладок вместо шести.
+        tab_slot = acquire_tab_slot(account.folder_id,
+                                    account.profile_id)
+
+        if not tab_slot:
+            print(f'[fb] свободных вкладок в профиле нет '
+                  f'(потолок {PROFILE_TAB_LIMIT}), откладываю разбор ящика '
+                  f'{account.id}')
             raise Retry(defer=5)
 
-        page = await context.new_page()
+        try:
+            page = await context.new_page()
+        except Exception:
+            release_tab_slot(account.folder_id, account.profile_id, tab_slot)
+            raise
 
         try:
             try:
@@ -1562,6 +1580,8 @@ async def parse_facebook_account(account: Account,
                 await asyncio.sleep(1)
             except Exception as ex:
                 print('[fb] ERROR WITH CLOSE PAGE', ex)
+
+            release_tab_slot(account.folder_id, account.profile_id, tab_slot)
 
 
 async def parse_facebook_thread(account: Account,
@@ -1593,10 +1613,25 @@ async def parse_facebook_thread(account: Account,
 
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
 
-        if len(context.pages) >= 6:
+        # Слот под вкладку занимается, а не просто считается. Прежняя
+        # проверка `len(context.pages) >= 6` ничего не резервировала: у
+        # воркера разбора max_jobs = 20, задачи стартуют вместе, все читают
+        # счётчик до того, как появится первая вкладка, и все его проходят.
+        # В профиле открывалось полтора десятка вкладок вместо шести.
+        tab_slot = acquire_tab_slot(account.folder_id,
+                                    account.profile_id)
+
+        if not tab_slot:
+            print(f'[fb] свободных вкладок в профиле нет '
+                  f'(потолок {PROFILE_TAB_LIMIT}), откладываю разбор чата '
+                  f'{thread.thread_id}')
             raise Retry(defer=25)
 
-        page = await context.new_page()
+        try:
+            page = await context.new_page()
+        except Exception:
+            release_tab_slot(account.folder_id, account.profile_id, tab_slot)
+            raise
 
         try:
             try:
@@ -1626,6 +1661,8 @@ async def parse_facebook_thread(account: Account,
                 await asyncio.sleep(1)
             except Exception as ex:
                 print('[fb] ERROR WITH CLOSE PAGE', ex)
+
+            release_tab_slot(account.folder_id, account.profile_id, tab_slot)
 
 
 # ------------------------------------------------------------ отправка ----
@@ -2022,7 +2059,18 @@ async def send_facebook_message(message: Message,
 
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
 
-        if len(context.pages) >= 6:
+        # Слот под вкладку занимается, а не просто считается. Прежняя
+        # проверка `len(context.pages) >= 6` ничего не резервировала: у
+        # воркера разбора max_jobs = 20, задачи стартуют вместе, все читают
+        # счётчик до того, как появится первая вкладка, и все его проходят.
+        # В профиле открывалось полтора десятка вкладок вместо шести.
+        tab_slot = acquire_tab_slot(folder_id, profile_id)
+
+        if not tab_slot:
+            print(f'[fb] свободных вкладок в профиле нет '
+                  f'(потолок {PROFILE_TAB_LIMIT}), откладываю отправку '
+                  f'сообщения {message.id}')
+
             # Счётчик попыток на сообщении ведёт отправитель, а не arq: по
             # нему оператор видит, что сообщение висит.
             await publish_event(redis_pool,
@@ -2038,7 +2086,12 @@ async def send_facebook_message(message: Message,
 
             raise Retry(defer=15)
 
-        page = await context.new_page()
+        try:
+            page = await context.new_page()
+        except Exception:
+            release_tab_slot(folder_id, profile_id, tab_slot)
+            raise
+
         send_success = False
         sibling_rows = []
 
@@ -2110,6 +2163,8 @@ async def send_facebook_message(message: Message,
                 await asyncio.sleep(1)
             except Exception as ex:
                 print('[fb] ERROR WITH CLOSE PAGE', ex)
+
+            release_tab_slot(folder_id, profile_id, tab_slot)
 
     await _mark_message_sent(message,
                              sent_id,
