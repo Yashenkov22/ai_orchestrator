@@ -2,6 +2,7 @@ import json
 import time
 
 from math import ceil
+from random import randint
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
@@ -16,7 +17,8 @@ from sqlalchemy import select, and_, or_, text, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import contains_eager, joinedload
 
-from config import ADMIN_URL, GENERATE_PHOTO_CAPTION, LINK_MAX_POSTPONES
+from config import (ADMIN_URL, GENERATE_PHOTO_CAPTION,
+                    LINK_SILENCE_MIN_MINUTES, LINK_SILENCE_MAX_MINUTES)
 from db.base import Account, Attachment, Brand, Thread, Message
 from db.queries import (active_accounts_query,
                         count_text_messages_by_thread_id,
@@ -45,12 +47,11 @@ from utils.tasks import (answer_to_comment_under_post_and_to_dm, get_active_scen
                          playwright_send_message,
                          test_playwright,
                          try_update_thread_memory)
-from utils.ai import (ai_translate_message, ai_translate_user_information, ask_is_photo_requested,
-                      ask_is_reply_expected,
+from utils.ai import (ai_translate_message, ai_translate_user_information,
                       generate_caption_to_coffee_scenario_photo, generate_how_are_you_message_to_thread,
                       generate_new_message_to_thread)
 from utils.enums import (CoffeeStatusEnum, CoffeeStepLogSchema, MessageStatusEnum, MessageTypeEnum,
-                         LinkStatusEnum, LinkTriggerEnum, LINK_TERMINAL_STATUSES,
+                         LinkStatusEnum, LINK_TERMINAL_STATUSES,
                          PlatformEnum,
                          ScenarioKindEnum, ScenarioPhotoPurposeEnum)
 
@@ -277,8 +278,32 @@ async def start_task_for_check_unaswer_coffee_threads(cxt):
             status = get_coffee_state(thread).status
             is_active = status == CoffeeStatusEnum.ACTIVE
         elif active_scenario == ScenarioKindEnum.LINK:
-            status = get_link_state(thread).status
+            link_state = get_link_state(thread)
+            status = link_state.status
             is_active = status == LinkStatusEnum.ACTIVE
+
+            # Будильник link-сценария. Статус waiting значит, что порог взят и
+            # чат молчит намеренно; когда выдержка вышла, разбудить сценарий
+            # больше некому — обычная генерация в link-чатах заглушена, а
+            # собеседник за эти часы мог и не написать.
+            #
+            # Будильником работает эта задача, а не отложенный джоб arq: она
+            # ходит раз в 10 минут и каждый раз перечитывает состояние из базы,
+            # поэтому переживает и перезапуск воркера, и сброс Redis. Для окна
+            # в 4-8 часов такой точности с запасом хватает.
+            if link_state.silence_is_over():
+                job = await _redis_pool.enqueue_job(
+                    'background_link_scenario',
+                    thread.id,
+                    _queue_name='arq:ai',
+                    # Тот же id, что у диспатчера сообщений: если собеседник
+                    # написал в ту же секунду, второй шаг не уйдёт дважды.
+                    _job_id=f'link_scenario:{thread.id}',
+                )
+
+                print(f' -> link scenario: выдержка в чате {thread.id} истекла, '
+                      f'бужу отправку - {job.job_id if job else None}')
+                continue
         else:
             print(f' -> в чате {thread.id} нет занимающего сценария, пропускаем')
             continue
@@ -1506,19 +1531,35 @@ async def try_answer_by_comment(cxt,
 
 async def background_link_scenario(cxt,
                                    thread_id: int):
-    """Link-сценарий: один раз за чат отправить фото со ссылками на соцсети.
+    """Link-сценарий: ссылки на соцсети после выдержки в 4-8 часов.
 
-    Срабатывает либо по порогу текстовых сообщений, либо по ранней просьбе
-    собеседника. Пока сценарий не сработал, задача отвечает за обычную
-    генерацию ответа: try_add_messages её глушит, иначе при срабатывании
-    собеседник получил бы два сообщения подряд — обычный ответ и фото.
+    Три фазы, их хранит link_state.status:
+
+    1. active — ждём порога текстовых сообщений. Пока ждём, задача отвечает за
+       обычную генерацию ответа: try_add_messages её глушит, иначе при
+       срабатывании собеседник получил бы два сообщения подряд — обычный ответ
+       и фото.
+    2. waiting — порог взят, молчим 4-8 часов. Отправки здесь нет: взятый порог
+       сам по себе ничего не шлёт, он только запускает выдержку. Молчание
+       держится именно этой задачей — обычная генерация так и остаётся
+       заглушенной, и больше ответить некому. Разбудит её
+       start_task_for_check_unaswer_coffee_threads, когда истечёт silence_until.
+    3. completed — ушло единственное сообщение сценария, со ссылками.
+
+    Отправка по выходе из выдержки безусловна: ни триггеров, ни проверки
+    подходящего момента. Подстраивается под переписку сам текст — подпись
+    генерируется по последним сообщениям чата, так что сообщение приходит в
+    контексте, а не как автоответчик по таймеру.
+
+    Задачу зовут на каждое текстовое сообщение собеседника, поэтому в фазе
+    выдержки она выходит сразу и ничего не делает — так и задумано.
     """
     print(' -> running link scenario bg...')
     sessionmaker = cxt['sessionmaker']
     redis_pool = cxt['redis_pool']
 
-    fired_trigger = None
-    postponed = False
+    enter_silence = False
+    send_now = False
     attachment = None
     message_payload = None
     state_payload = None
@@ -1546,9 +1587,18 @@ async def background_link_scenario(cxt,
             print(f' -> link scenario: статус {link_state.status}, ничего не делаем')
             return
 
-        if thread.is_blocked or thread.proccess_block:
-            print(f' -> link scenario: thread {thread_id} заблокирован, пропускаем')
+        # Фаза выдержки. Пока срок не вышел — выходим, не делая ничего: ни
+        # отправки, ни обычного ответа. Выход именно здесь, до запроса истории
+        # сообщений и до любого обращения к модели: в этой фазе задачу дёргает
+        # каждое входящее сообщение, и платить за них нечем.
+        if (link_state.status == LinkStatusEnum.WAITING
+                and not link_state.silence_is_over()):
+            print(f' -> link scenario: выдержка до {link_state.silence_until}, молчим')
             return
+
+        # if thread.is_blocked or thread.proccess_block:
+        #     print(f' -> link scenario: thread {thread_id} заблокирован, пропускаем')
+        #     return
 
         messages_for_raw_log = await get_N_last_messages(message_count=50,
                                                          thread_id=thread.id,
@@ -1569,36 +1619,52 @@ async def background_link_scenario(cxt,
                   f'(старт {link_state.start_message_count} + {link_state.messages_until_action})')
 
             if link_scenario_is_ready(link_state, current_message_count):
-                # Порог достигнут. Отправляем не всегда: он мог совпасть с
-                # «привет» или «как дела?», и фото со ссылками в ответ на них
-                # читается как автоответчик.
-                if link_state.postponed_count >= LINK_MAX_POSTPONES:
-                    # Потолок: дальше не спрашиваем, иначе собеседник с
-                    # вопросом в каждом сообщении откладывает сценарий навсегда.
-                    print(f' -> link scenario: откладывали {link_state.postponed_count} раз, '
-                          f'потолок {LINK_MAX_POSTPONES} — отправляем не спрашивая')
-                    fired_trigger = LinkTriggerEnum.MESSAGE_COUNT
+                # Порог взят — уходим в выдержку, ничего не отправляя.
+                enter_silence = True
 
-                elif not await ask_is_reply_expected(raw_messages_log):
-                    fired_trigger = LinkTriggerEnum.MESSAGE_COUNT
+        elif link_state.status == LinkStatusEnum.WAITING:
+            # Сюда доходим, только когда выдержка истекла: иначе сработал бы
+            # ранний выход выше. Значит, пора отправлять, и безусловно: момент
+            # не выбирается, в контекст сообщение попадает за счёт текста,
+            # который генерируется по последним сообщениям чата.
+            send_now = True
 
-                elif await ask_is_photo_requested(raw_messages_log):
-                    # Собеседник сам попросил фото или ссылки: просьба весомее
-                    # нашей вежливости, даже если в том же сообщении поздоровался.
-                    print(' -> link scenario: момент неудачный, но просьба есть — отправляем')
-                    fired_trigger = LinkTriggerEnum.USER_REQUEST
+        # Выдержка начинается здесь, и отправки в этой ветке нет: сценарий
+        # уходит в молчание до silence_until, а дальше его разбудит
+        # start_task_for_check_unaswer_coffee_threads.
+        if enter_silence:
+            now = datetime.now(tz=timezone.utc)
 
-                else:
-                    # Откладываем: ниже отработает обычная генерация, а в
-                    # state уйдёт счётчик, чтобы оператор видел «ждём момента»,
-                    # а не нулевой остаток без движения.
-                    postponed = True
+            # Кубик бросается ровно один раз и ровно здесь, а в состояние
+            # ложится готовая дата: будильник перечитывает её каждые 10 минут,
+            # и храни мы длительность, окно пересчитывалось бы на каждом
+            # проходе и не кончилось бы никогда.
+            silence_minutes = randint(LINK_SILENCE_MIN_MINUTES,
+                                      LINK_SILENCE_MAX_MINUTES)
 
-            elif await ask_is_photo_requested(raw_messages_log):
-                fired_trigger = LinkTriggerEnum.USER_REQUEST
+            link_state.status = LinkStatusEnum.WAITING
+            link_state.silence_started_at = now
+            link_state.silence_until = now + timedelta(minutes=silence_minutes)
 
-        if fired_trigger:
-            print(f' -> link scenario сработал по триггеру {fired_trigger}')
+            print(f' -> link scenario: порог взят, выдержка {silence_minutes} мин, '
+                  f'до {link_state.silence_until}')
+
+            thread.link_state = link_state.model_dump(mode="json")
+            state_payload = thread.link_state
+
+            await execute_and_catch_db_error(_session.commit(),
+                                             _session,
+                                             with_rollback=True)
+
+            await publish_scenario_state_event(redis_pool,
+                                               thread_id=thread_id,
+                                               kind=ScenarioKindEnum.LINK,
+                                               state=state_payload,
+                                               account_id=account_id)
+            return
+
+        if send_now:
+            print(' -> link scenario: выдержка позади, собираю сообщение')
 
             scenario_photos = await get_account_scenario_data_by_id(thread.account_id,
                                                                      _session)
@@ -1611,7 +1677,7 @@ async def background_link_scenario(cxt,
                 account_utc=thread.account.brand.utc)
 
             if not generated_message_data:
-                # Ссылки убрали после активации: отправлять нечего, отменяем
+                # Ссылки убрали по ходу сценария: отправлять нечего, отменяем
                 # сценарий, но не падаем посреди переписки. Отсутствие фото
                 # сюда больше не приводит — без него уйдёт текст со ссылками.
                 print(f' -> link scenario: отправлять нечего, отменяем сценарий в thread {thread_id}')
@@ -1685,9 +1751,9 @@ async def background_link_scenario(cxt,
 
             _session.add(Attachment(**attachment))
 
-        # Отправленное домашнее фото запоминается до разбора триггеров: его
-        # могли отправить и в отложенной ветке, а холд с историей нужен в
-        # любом случае. Ветки ниже перезапишут дамп уже с этими полями.
+        # Отправленное домашнее фото запоминается здесь же: до сюда доходит
+        # только обычная генерация (в сценарной home_photo_id не бывает),
+        # поэтому ветка ниже дамп не перезапишет и холд надо сохранить самим.
         if generated_message_data.home_photo_id:
             link_state.home_photo_data.photo_list.append(
                 generated_message_data.home_photo_id)
@@ -1699,25 +1765,12 @@ async def background_link_scenario(cxt,
             thread.link_state = link_state.model_dump(mode="json")
             state_payload = thread.link_state
 
-        if fired_trigger:
+        if send_now:
+            # Единственное сообщение сценария ушло — он отработал целиком.
             link_state.status = LinkStatusEnum.COMPLETED
-            link_state.trigger = fired_trigger
             link_state.sent_links = normalize_social_links(thread.account.brand.social_media_links)
             link_state.sent_message_id = sent_message_id
             link_state.completed_at = datetime.now(tz=timezone.utc)
-
-            thread.link_state = link_state.model_dump(mode="json")
-            state_payload = thread.link_state
-
-        elif postponed:
-            # Статус остаётся active: сценарий не отменён, а ждёт следующего
-            # сообщения. Порог уже достигнут и сам по себе не изменится, так
-            # что повторная проверка случится на ближайшем сообщении.
-            link_state.postponed_count += 1
-            link_state.last_postponed_at = datetime.now(tz=timezone.utc)
-
-            print(f' -> link scenario: отложили отправку, '
-                  f'{link_state.postponed_count} из {LINK_MAX_POSTPONES}')
 
             thread.link_state = link_state.model_dump(mode="json")
             state_payload = thread.link_state

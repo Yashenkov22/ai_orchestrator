@@ -173,14 +173,18 @@ class ScenarioKindEnum(str, Enum):
 class LinkStatusEnum(str, Enum):
     ACTIVE = 'active'
     PAUSE = 'in pause'
+    # Выдержка между взятым порогом и отправкой. Не терминальный статус: чат
+    # сценарием по-прежнему занят, просто задача в нём молчит до
+    # link_state.silence_until, а когда срок выйдет — отправляет сообщение
+    # со ссылками.
+    #
+    # Отдельный статус, а не PAUSE, именно потому, что на паузе задача
+    # продолжает отвечать как обычно — обычная генерация в link-чатах заглушена
+    # и лежит на ней же. В выдержке отвечать нельзя вообще, иначе никакой
+    # выдержки нет.
+    WAITING = 'waiting'
     COMPLETED = 'completed'
     CANCELLED = 'cancelled'
-
-
-class LinkTriggerEnum(str, Enum):
-    """Чем завершился link-сценарий."""
-    MESSAGE_COUNT = 'message_count'
-    USER_REQUEST = 'user_request'
 
 
 class ScenarioPhotoPurposeEnum(str, Enum):

@@ -51,6 +51,43 @@ INBOX_URL = f'{FB_HOST}/messages/t/'
 LIST_WAIT_ROUNDS = 12
 LIST_WAIT_STEP_MS = 1500
 
+# Подгрузка списка прокруткой вниз.
+#
+# Шаг прокрутки — доля окна, а не прыжок в самый низ, и это обязательно:
+# список виртуализирован, уехавшие строки мессенджер выбрасывает из
+# разметки. Прыжок в конец пролистал бы середину мимо нас, и чаты оттуда в
+# базу бы не попали. Шаг меньше окна, чтобы на стыке кругов ничего не
+# проскочило.
+THREAD_LIST_SCROLL_STEP = 0.8
+
+# Потолок кругов полного обхода: ящик на тысячу чатов — это сотни шагов, и
+# упереться в потолок раньше конца списка хуже, чем лишняя минута. Цикл всё
+# равно выходит сам, едва список кончился.
+THREAD_LIST_SCROLL_ROUNDS = 300
+
+# Потолок обычного опроса, когда полный обход не заказан. Нужен затем, что
+# первого экрана мало: мессенджер рисует сразу десяток-полтора строк, и чат,
+# в котором написали, пока опрос не ходил, мог уехать ниже.
+#
+# Три круга — это около полусотни чатов и секунды четыре сверху. Не
+# компромисс между «первым экраном» и «всем ящиком», а запас по сортировке:
+# список идёт по времени, новое сообщение поднимает чат наверх, и полсотни
+# строк — это с большим запасом то, что успевает натечь между опросами.
+THREAD_LIST_SHORT_SCROLL_ROUNDS = 3
+
+THREAD_LIST_SCROLL_WAIT_MS = 1200
+
+# Сколько кругов подряд без новых строк терпим при полном обходе, прежде
+# чем решить, что список кончился. Не один: подгрузка очередной порции
+# иногда не укладывается в ожидание. Пять кругов — это около шести секунд
+# терпения в самом низу списка, и платим мы их ровно один раз за проход.
+#
+# У короткой прокрутки терпения нет: добрать ящик целиком она и не
+# пытается, так что упёрлись в дно — выходим сразу. На ящике в десяток
+# чатов это экономит те самые секунды, ради которых всё и затевалось.
+THREAD_LIST_SCROLL_IDLE_ROUNDS = 5
+THREAD_LIST_SHORT_SCROLL_IDLE_ROUNDS = 1
+
 
 # ---------------------------------------------------------------- сбор ----
 
@@ -123,6 +160,80 @@ _THREAD_LIST_JS = r"""
   return out;
 }
 """
+
+# Прокрутка списка вниз.
+#
+# Контейнер выводится из разметки, а не ищется своим селектором: своего
+# опознавательного знака у него нет, а классы мессенджера — это
+# сгенерированная каша вроде `x78zum5 xdt5ytf x1iyjqo2`, которая меняется
+# от сборки к сборке.
+#
+# Ищется он так: от каждой ссылки на чат поднимаемся до ближайшего предка,
+# который сам прокручивается, и побеждает тот, под которым таких ссылок
+# больше всего. Голосованием, а не подъёмом от первой ссылки, — и это не
+# перестраховка: на живой странице первая по порядку `a[href*="/t/"]`
+# лежала вне списка (15 ссылок на странице, 14 из них в списке), и подъём
+# от неё приводил в обёртку всей страницы. Та прокручивалась на 56
+# пикселей, разбор считал, что список кончился, и останавливался на первом
+# экране.
+#
+# Прокручиваемость проверяется по computed-стилю, а не по одной лишь
+# разнице высот: у обёрток страницы `overflow-y: visible` при
+# scrollHeight чуть больше clientHeight, и без проверки стиля такая
+# обёртка выигрывала бы у настоящего столбца.
+_THREAD_LIST_SCROLL_JS = r"""
+(step) => {
+  const LINK = 'a[href*="/t/"]';
+  const links = Array.from(document.querySelectorAll(LINK));
+  if (!links.length) return {found: false, links: 0};
+
+  const scrollable = n => {
+    const s = getComputedStyle(n);
+    return ['auto', 'scroll', 'overlay'].includes(s.overflowY)
+           && n.scrollHeight > n.clientHeight + 20;
+  };
+
+  const tally = new Map();
+
+  for (const a of links) {
+    let up = a.parentElement;
+    while (up && up !== document.documentElement) {
+      if (scrollable(up)) {
+        tally.set(up, (tally.get(up) || 0) + 1);
+        break;
+      }
+      up = up.parentElement;
+    }
+  }
+
+  if (!tally.size) return {found: false, links: links.length};
+
+  let el = null;
+  let best = -1;
+
+  for (const [node, n] of tally) {
+    if (n > best) { best = n; el = node; }
+  }
+
+  const before = el.scrollTop;
+  el.scrollTop = before + el.clientHeight * step;
+  const after = el.scrollTop;
+
+  return {
+    found: true,
+    moved: after > before,
+    at_bottom: after + el.clientHeight >= el.scrollHeight - 5,
+    before: before,
+    after: after,
+    height: el.scrollHeight,
+    view: el.clientHeight,
+    rows: best,
+    links: links.length,
+    containers: tally.size,
+  };
+}
+"""
+
 
 # Слова, которыми мессенджер помечает непрочитанный чат. Список открытый:
 # язык интерфейса задаётся профилем, и при смене языка сюда надо дописать.
@@ -238,8 +349,14 @@ async def check_pin_code(page: Page) -> bool:
         return False
 
 
-async def collect_thread_list(page) -> list[dict]:
-    """Открывает список чатов и снимает с него строки."""
+async def collect_thread_list(page,
+                              whole_list: bool = False) -> list[dict]:
+    """Открывает список чатов и снимает с него строки.
+
+    Прокручивается список в обоих случаях, разная только глубина:
+    whole_list листает до конца, иначе берётся несколько кругов сверх
+    первого экрана.
+    """
     await page.goto(INBOX_URL, wait_until='domcontentloaded')
 
     # pin code check
@@ -262,7 +379,95 @@ async def collect_thread_list(page) -> list[dict]:
     # в чат на каждом круге.
     await _check_history_restored(page)
 
+    if rows:
+        rows = await _scroll_for_threads(page, rows, whole=whole_list)
+
     return [normalize_thread_row(r) for r in rows]
+
+
+async def _scroll_for_threads(page,
+                              rows: list[dict],
+                              whole: bool = False) -> list[dict]:
+    """Докручивает список чатов вниз, пока подгружаются новые строки.
+
+    whole — полный обход ящика: крутим до конца списка. Без него проход
+    короткий, на несколько кругов: обычному опросу нужен не весь ящик, а
+    запас сверх первого экрана.
+
+    Устроено как прокрутка переписки и по той же причине осторожно: худший
+    исход — недобор хвоста списка, а не зацикливание. Отсюда жёсткий потолок
+    кругов и выход, едва количество строк перестало расти.
+
+    Собранное копится в словаре, а не перечитывается со страницы заново:
+    список мессенджер виртуализирует — уехавшие вверх строки он выбрасывает
+    из разметки, и простое перечитывание на длинном ящике отдавало бы только
+    текущее окно.
+
+    Строка, встреченная повторно, не переписывается: первое чтение самое
+    свежее. Список отсортирован по времени, читаем мы его сверху вниз, и
+    пока мы листаем, в нём могут появиться новые сообщения — тогда чат
+    всплывает наверх и попадается второй раз, уже с более старым превью,
+    если страница успела его перерисовать.
+    """
+    max_rounds = (THREAD_LIST_SCROLL_ROUNDS if whole
+                  else THREAD_LIST_SHORT_SCROLL_ROUNDS)
+    idle_limit = (THREAD_LIST_SCROLL_IDLE_ROUNDS if whole
+                  else THREAD_LIST_SHORT_SCROLL_IDLE_ROUNDS)
+
+    collected = {row['thread_id']: row for row in rows if row.get('thread_id')}
+    idle = 0
+
+    for round_no in range(max_rounds):
+        probe = await page.evaluate(_THREAD_LIST_SCROLL_JS,
+                                    THREAD_LIST_SCROLL_STEP)
+
+        if not probe or not probe.get('found'):
+            print(f"  [fb] список: прокручивать нечего, контейнер не найден "
+                  f"(ссылок на странице {probe.get('links') if probe else '?'})")
+            break
+
+        if round_no == 0:
+            print(f"  [fb] список: {probe.get('height')} пикселей при окне "
+                  f"{probe.get('view')}, строк в столбце {probe.get('rows')} "
+                  f"из {probe.get('links')} ссылок на странице, "
+                  f"прокручиваемых узлов {probe.get('containers')}")
+
+        await page.wait_for_timeout(THREAD_LIST_SCROLL_WAIT_MS)
+        batch = await page.evaluate(_THREAD_LIST_JS)
+
+        was = len(collected)
+
+        for row in batch:
+            if row.get('thread_id'):
+                collected.setdefault(row['thread_id'], row)
+
+        if len(collected) > was:
+            idle = 0
+            print(f'  [fb] прокрутка списка {round_no + 1}: чатов стало '
+                  f'{len(collected)}')
+            continue
+
+        idle += 1
+
+        # Новых строк не приехало. Выходим не сразу: очередная порция
+        # иногда не укладывается в ожидание, и круг, на котором ниже уже не
+        # двинуться, но строки вот-вот приедут, обрубил бы сбор.
+        if idle >= idle_limit and (
+                probe.get('at_bottom') or not probe.get('moved')):
+            print(f'  [fb] прокрутка списка: ниже некуда, всего '
+                  f'{len(collected)}')
+            break
+    else:
+        # Потолок. При полном обходе это повод сказать вслух, что ящик мог
+        # не кончиться; при коротком проходе потолок — штатный выход.
+        if whole:
+            print(f'  [fb] прокрутка списка: потолок в {max_rounds} кругов, '
+                  f'собрано {len(collected)} — список может быть длиннее')
+        else:
+            print(f'  [fb] короткая прокрутка: {max_rounds} круга, собрано '
+                  f'{len(collected)}')
+
+    return list(collected.values())
 
 
 # ------------------------------------------------------- сохранение ----
@@ -483,7 +688,19 @@ async def process_fb_threads(threads: list[dict],
                             type='Thread for list updated',
                             payload={
                                 'id': new_thread.id,
-                                'account_name': account.username,
+                                'account_id': new_thread.account_id,
+                                # Площадка — с треда, а не с ящика: тред
+                                # помнит её сам и свой ящик переживает.
+                                # Фронт рисует по ней окантовку карточки и
+                                # фильтрует доску. Здесь это особенно важно:
+                                # событие публикуется только для новых
+                                # тредов, то есть ровно для тех карточек,
+                                # которые появляются в списке живыми.
+                                'platform_type': new_thread.platform_type,
+                                # Как в ручках списков, иначе живое событие
+                                # подменит view_name сырым логином.
+                                'account_name': (account.view_name
+                                                 or account.username),
                                 'user_name': insta_user.username,
                                 'has_unread': new_thread.is_unread,
                                 'last_activity': '',
@@ -544,6 +761,23 @@ NON_TEXT_PLACEHOLDER = '* вложение неизвестного вида'
 
 # Сколько вложений забираем из одного сообщения.
 MAX_MEDIA_PER_MESSAGE = 10
+
+# Сколько раз перечитываем страницу, если на ней есть сообщения, в которых
+# не видно ничего: ни текста, ни ссылки, ни вложения.
+#
+# Пустыми они бывают не потому, что пусты, а потому, что картинку мессенджер
+# ещё не положил в разметку. Шифрованное вложение он сперва качает и
+# расшифровывает, и только потом подставляет в src готовую data-ссылку, —
+# а пузырь сообщения к этому времени уже нарисован. Разбор, пришедший в
+# эту щель, видел сообщение ни с чем и сохранял его заглушкой «вложение
+# неизвестного вида». Навсегда: дедуп идёт по message_id, и к сохранённому
+# сообщению разбор больше не возвращается.
+MUTE_ROW_RETRIES = 2
+MUTE_ROW_WAIT_MS = 1500
+
+# Сколько раз переспрашиваем разметку о данных конкретного вложения.
+MEDIA_GRAB_ATTEMPTS = 2
+MEDIA_GRAB_WAIT_MS = 700
 
 # Типы, которые умеем раскладывать по полкам. Ключ — mime из data-ссылки,
 # значение — тип вложения (как его ждёт Attachment.media_type) и
@@ -821,6 +1055,8 @@ def normalize_message_row(row: dict,
         'text': body,
         'media_count': media_count,
         'media_files': [],
+        # Данные вложений, если их успели снять со страницы при сборе.
+        'media_sources': row.get('media_sources') or [],
     }
 
 
@@ -866,6 +1102,75 @@ async def _fetch_media_sources(page,
     except Exception as ex:
         print(f'  [fb] не смогли забрать вложения сообщения {message_id}: {ex}')
         return []
+
+
+def _row_is_mute(row: dict) -> bool:
+    """Сообщение, в котором не видно ничего: ни текста, ни ссылки, ни медиа."""
+    return (not (row.get('text') or '').strip()
+            and not row.get('link')
+            and not row.get('media_count'))
+
+
+async def _wait_for_mute_rows(page,
+                              rows: list[dict]) -> list[dict]:
+    """Перечитывает страницу, пока на ней есть сообщения ни с чем.
+
+    Терпение нужно только таким сообщениям и только пока они есть: чат, где
+    всё разобралось с первого раза, ничего не ждёт. Расход ограничен сверху
+    и платится один раз за проход.
+
+    Пустым сообщение может остаться и честно — наклейкой, которую мы не
+    умеем читать, или звонком без подписи. Поэтому круги считаны: дождаться
+    того, чего нет, нельзя, а разбор всей переписки задержать можно.
+    """
+    for attempt in range(MUTE_ROW_RETRIES):
+        mute = [row for row in rows if _row_is_mute(row)]
+
+        if not mute:
+            return rows
+
+        print(f'  [fb] сообщений без текста и вложений — {len(mute)}, '
+              f'перечитываю страницу ({attempt + 1}/{MUTE_ROW_RETRIES})')
+
+        await page.wait_for_timeout(MUTE_ROW_WAIT_MS)
+        rows = await page.evaluate(_THREAD_MESSAGES_JS)
+
+    return rows
+
+
+async def _grab_media_sources(page,
+                              rows: list[dict]):
+    """Снимает данные вложений, пока сообщения ещё в разметке.
+
+    Снимать их позже нельзя, и это не предосторожность. Переписку
+    мессенджер виртуализирует: прокрутка вверх выбрасывает из разметки
+    нижние сообщения — то есть самые свежие, ровно те, ради которых разбор
+    и затевался. Проверено на живом чате: до прокрутки все четыре вложения
+    отдавались, после пяти кругов — ни одного, и самих сообщений в разметке
+    уже не было. А `_apply_media` ходит за данными как раз после сбора,
+    когда прокрутка позади, — и получал пустоту, из которой выходила
+    заглушка.
+
+    Зовётся только на прокручиваемом проходе: без прокрутки со страницы
+    ничего не уезжает, и платить base64 за всю видимую переписку на каждом
+    опросе незачем — там данные по-прежнему забираются позже и только для
+    новых сообщений.
+    """
+    for row in rows:
+        if not row.get('media_count') or row.get('media_sources'):
+            continue
+
+        for attempt in range(MEDIA_GRAB_ATTEMPTS):
+            sources = await _fetch_media_sources(page, row['message_id'])
+
+            if sources:
+                row['media_sources'] = sources
+                break
+
+            await page.wait_for_timeout(MEDIA_GRAB_WAIT_MS)
+        else:
+            print(f"  [fb] вложения сообщения {row['message_id']} не "
+                  f"отдались, заявлено {row['media_count']}")
 
 
 async def _save_media(sources: list[str],
@@ -922,8 +1227,11 @@ async def _apply_media(page,
     if not message.get('media_count'):
         return
 
-    sources = await _fetch_media_sources(page,
-                                        message['message_id'])
+    # Снятое при сборе в приоритете: к этому моменту сообщения на странице
+    # может уже не быть. Пустой список — это не «нет вложений», а «не
+    # снимали», так что идём за ними сами.
+    sources = message.get('media_sources') or await _fetch_media_sources(
+        page, message['message_id'])
 
     media_files = await _save_media(sources,
                                     thread_key,
@@ -973,8 +1281,13 @@ async def collect_thread_messages(page,
 
     await _check_history_restored(page)
 
+    rows = await _wait_for_mute_rows(page, rows)
+
     if not rows or not with_scroll:
         return rows
+
+    # До прокрутки, а не после: дальше эти сообщения из разметки уедут.
+    await _grab_media_sources(page, rows)
 
     return await _scroll_for_history(page, rows)
 
@@ -1010,10 +1323,20 @@ async def _scroll_for_history(page,
         batch = await page.evaluate(_THREAD_MESSAGES_JS)
 
         was = len(collected)
+        arrived = []
 
         for row in batch:
-            if row.get('message_id'):
-                collected.setdefault(row['message_id'], row)
+            message_id = row.get('message_id')
+
+            if not message_id or message_id in collected:
+                continue
+
+            collected[message_id] = row
+            arrived.append(row)
+
+        # Вложения снимаем сразу, этим же кругом: следующий выбросит эти
+        # сообщения из разметки, и забирать будет уже неоткуда.
+        await _grab_media_sources(page, arrived)
 
         if len(collected) > was:
             print(f'  [fb] прокрутка {round_no + 1}: сообщений стало '
@@ -1172,7 +1495,8 @@ async def parse_facebook_account(account: Account,
 
         try:
             try:
-                threads = await collect_thread_list(page)
+                threads = await collect_thread_list(
+                    page, whole_list=account.parse_whole_thread_list)
             except HistoryNotRestored as ex:
                 print(f'[fb] ящик {account.id}: {ex}. Разбор пропущен — '
                       f'нужно ввести PIN-код в самом профиле')
@@ -1361,12 +1685,43 @@ async def _wait_attachments_sent(page,
         return False
 
 
+async def _type_multiline(page,
+                          box,
+                          text: str):
+    """Набирает текст в композер, не разрывая его на отдельные сообщения.
+
+    Перевод строки набирать как символ нельзя. press_sequentially отдаёт
+    '\n' нажатием Enter, а Enter в композере мессенджера — это отправка:
+    текст из нескольких абзацев уходил не одним сообщением, а по сообщению
+    на абзац. У link-сценария из-за этого подпись улетала отдельно от
+    ссылок, и собеседник получал два сообщения подряд вместо одного.
+
+    Мягкий перенос внутри сообщения — Shift+Enter, ровно как у человека.
+    """
+    lines = text.split('\n')
+
+    for index, line in enumerate(lines):
+        if index:
+            await page.keyboard.press('Shift+Enter')
+
+        if not line:
+            continue
+
+        char_delay = random.uniform(30, 90)
+
+        await box.press_sequentially(
+            line,
+            delay=char_delay,
+            timeout=int(len(line) * char_delay) + 5_000)
+
+
 async def _find_sent_message_id(page,
                                 known: set[str],
                                 interlocutor_name: str | None,
                                 text: str | None,
-                                with_media: bool = False) -> str | None:
-    """Идентификатор только что отправленного сообщения.
+                                with_media: bool = False) -> tuple[str | None,
+                                                                   list[dict]]:
+    """Идентификатор отправленного сообщения и его строки-близнецы.
 
     Ищем среди тех, которых ещё нет в базе, отбрасываем чужие — собеседник
     мог ответить, пока мы ждём, — и берём самый свежий по времени.
@@ -1382,6 +1737,11 @@ async def _find_sent_message_id(page,
     Нужно это, чтобы следующий разбор не записал наше сообщение вторым
     экземпляром: дедуп у фейсбука поимённый, а у строки, созданной при
     отправке, идентификатора площадки нет.
+
+    Вторым значением отдаются остальные наши свежие строки — те, что
+    площадка создала из той же отправки, но которые мы не взяли себе.
+    Без них дедуп закрывает ровно одну строку из двух, и подпись к
+    вложению всё равно приезжала в базу повторно.
     """
     for attempt in range(SENT_ID_WAIT_ROUNDS):
         await page.wait_for_timeout(SENT_ID_WAIT_STEP_MS)
@@ -1398,6 +1758,12 @@ async def _find_sent_message_id(page,
                  and message_timestamp_ms(row['message_id'])
                  and not _is_from_interlocutor(row, interlocutor_name)]
 
+        # Отбор для выбора своей строки сужаем, а список близнецов
+        # считаем по полному набору: иначе строка с подписью, отсеянная
+        # ради картинки, осталась бы ничьей — а она и есть тот самый
+        # второй экземпляр.
+        candidates = fresh
+
         if with_media:
             fresh = [row for row in fresh if row.get('media_count')]
         elif text:
@@ -1408,15 +1774,20 @@ async def _find_sent_message_id(page,
         if fresh:
             newest = max(fresh,
                          key=lambda row: message_timestamp_ms(row['message_id']))
-            print(f'  [fb] отправленное сообщение найдено: '
-                  f'{newest["message_id"]} (попытка {attempt + 1})')
 
-            return newest['message_id']
+            siblings = [row for row in candidates
+                        if row['message_id'] != newest['message_id']]
+
+            print(f'  [fb] отправленное сообщение найдено: '
+                  f'{newest["message_id"]} (попытка {attempt + 1}), '
+                  f'строк-близнецов {len(siblings)}')
+
+            return newest['message_id'], siblings
 
     print(f'  [fb] идентификатор отправленного сообщения не нашёлся за '
           f'{SENT_ID_WAIT_ROUNDS} попыток')
 
-    return None
+    return None, []
 
 
 def attachment_paths(message: Message) -> list[str]:
@@ -1544,6 +1915,7 @@ async def send_facebook_message(message: Message,
 
         page = await context.new_page()
         send_success = False
+        sibling_rows = []
 
         try:
             await page.goto(THREAD_URL.format(thread_id=thread.thread_id),
@@ -1573,12 +1945,7 @@ async def send_facebook_message(message: Message,
             await asyncio.sleep(random.uniform(0.3, 0.7))
 
             if text:
-                char_delay = random.uniform(30, 90)
-                type_timeout = int(len(text) * char_delay) + 5_000
-
-                await box.press_sequentially(text,
-                                             delay=char_delay,
-                                             timeout=type_timeout)
+                await _type_multiline(page, box, text)
 
             await asyncio.sleep(random.uniform(0.4, 1.0))
             await page.keyboard.press('Enter')
@@ -1601,7 +1968,7 @@ async def send_facebook_message(message: Message,
             print(f'[fb] сообщение {message.id} отправлено '
                   f'(композер очистился, вложений {len(paths)})')
 
-            sent_id = await _find_sent_message_id(
+            sent_id, sibling_rows = await _find_sent_message_id(
                 page,
                 known,
                 thread.insta_user.username if thread.insta_user else None,
@@ -1617,15 +1984,86 @@ async def send_facebook_message(message: Message,
     await _mark_message_sent(message,
                              sent_id,
                              session,
-                             redis_pool)
+                             redis_pool,
+                             sibling_rows=sibling_rows)
 
     return True
+
+
+async def _save_sibling_messages(thread: Thread,
+                                 rows: list[dict],
+                                 session: AsyncSession) -> list[Message]:
+    """Записывает строки, которые площадка создала из одной нашей отправки.
+
+    Подпись к вложению мессенджер отправляет отдельным сообщением: на одну
+    нашу отправку в ленте появляются две строки. Свою мы помечаем
+    идентификатором строки с картинкой, а строка с подписью оставалась
+    ничьей — ближайший разбор видел её незнакомой и записывал вторым
+    экземпляром того же текста. Эти строки в базе и видел оператор как
+    дубль.
+
+    Записываем их как есть, разбирая тем же normalize_message_row, что и
+    обычный разбор: так строка в базе ничем не отличается от той, что
+    появилась бы сама, только приезжает сразу и не плодит повтор.
+
+    Строки с вложениями пропускаем: файлы для них не скачаны, и запись без
+    файла была бы тем же пропуском, от которого мы уходим. Такая строка
+    может встретиться, только если площадка создала из одной отправки две
+    картинки, чего мы ни разу не видели.
+    """
+    if not rows:
+        return []
+
+    known = await get_thread_message_ids(thread.id, session)
+    interlocutor_name = thread.insta_user.username if thread.insta_user else None
+
+    saved = []
+
+    for row in rows:
+        if row.get('message_id') in known:
+            continue
+
+        if row.get('media_count'):
+            print(f"  [fb] строка-близнец {row.get('message_id')} с вложением "
+                  f"— пропускаю, файл не скачан")
+            continue
+
+        parsed = normalize_message_row(row, interlocutor_name)
+
+        if not parsed:
+            continue
+
+        sent_at = datetime.fromtimestamp(parsed['timestamp'] / 1000,
+                                         tz=timezone.utc)
+
+        saved.append(Message(thread_id=thread.id,
+                             sender='assistant',
+                             status=MessageStatusEnum.APPROVED.value,
+                             type=parsed['type'],
+                             text=parsed['text'],
+                             message_id=parsed['message_id'],
+                             created_at=sent_at,
+                             updated_at=sent_at))
+
+    if not saved:
+        return []
+
+    session.add_all(saved)
+
+    await execute_and_catch_db_error(session.commit(),
+                                     session,
+                                     with_rollback=True)
+
+    print(f'  [fb] записано строк-близнецов: {len(saved)}')
+
+    return saved
 
 
 async def _mark_message_sent(message: Message,
                              sent_id: str | None,
                              session: AsyncSession,
-                             redis_pool: ArqRedis):
+                             redis_pool: ArqRedis,
+                             sibling_rows: list[dict] | None = None):
     """Отмечает сообщение отправленным и запоминает его идентификатор.
 
     Время берём из идентификатора площадки, а не из `now()`: так у своего
@@ -1673,6 +2111,28 @@ async def _mark_message_sent(message: Message,
     await execute_and_catch_db_error(session.commit(),
                                      session,
                                      with_rollback=True)
+
+    siblings = await _save_sibling_messages(thread, sibling_rows or [], session)
+
+    # Подпись к вложению площадка отправила отдельным сообщением, и его мы
+    # только что записали. Своей строке текст поэтому больше не нужен: она
+    # взяла себе идентификатор картинки, а текст несёт близнец. Без этого
+    # одна и та же подпись лежала бы в базе дважды — тот самый дубль,
+    # который видно в переписке и который дважды уедет в контекст модели.
+    #
+    # Снимаем после записи близнеца, а не до: не записался — текст
+    # остаётся при нас, и потерять его нельзя.
+    text_twin = next((row for row in siblings if row.text), None)
+
+    if saved.text and text_twin:
+        print(f'  [fb] подпись ушла отдельным сообщением '
+              f'{text_twin.message_id} — снимаю её со своей строки')
+
+        saved.text = None
+
+        await execute_and_catch_db_error(session.commit(),
+                                         session,
+                                         with_rollback=True)
 
     await publish_event(redis_pool,
                         type='Message updated',

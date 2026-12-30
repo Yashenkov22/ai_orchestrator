@@ -968,12 +968,19 @@ async def process_threads(
         #                                   with_rollback=True)
 
         # publish update to redis with updated thread info(new or updated)
-        payload = {
-            'account_id': current_thread.account_id,
-        }
         payload_thread = {
             "id": current_thread.id,
-            "account_name": account.username,
+            'account_id': current_thread.account_id,
+            # Площадка берётся с треда, а не с ящика: тред помнит её сам и
+            # свой ящик переживает (account_id — nullable с ON DELETE SET
+            # NULL). Фронт рисует по ней окантовку карточки и фильтрует
+            # доску, так что без этого поля чат, добавленный в список живым
+            # событием, выпадает из отфильтрованного списка до перезагрузки.
+            'platform_type': current_thread.platform_type,
+            # Формула та же, что в ручках списков: у ящика с заполненным
+            # view_name событие иначе затирает показанное имя сырым логином
+            # (фронт сливает объекты, и значение из события побеждает).
+            "account_name": account.view_name or account.username,
             "user_name": _insta_user.username,
             "has_unread": current_thread.is_unread,
             "last_activity": current_thread.timestamp_last_seen_message.strftime("%Y-%d-%m %H:%M")\
@@ -984,8 +991,6 @@ async def process_threads(
             'is_blocked': current_thread.is_blocked,
         }
 
-        payload['thread'] = payload_thread
- 
         await publish_event(redis_pool,
                             type='Thread for list updated',
                             payload=payload_thread,
@@ -2453,23 +2458,52 @@ async def try_add_messages(message_data: dict,
 
             elif active_scenario == ScenarioKindEnum.LINK:
                 print(' -> inside ScenarioKindEnum.LINK block...')
-                # Link-сценарий реагирует только на текстовые сообщения собеседника.
-                has_text_user_messages = any(msg.get('type', '') == MessageTypeEnum.TEXT and msg.get('sender', '') == 'user'
-                                             for msg in messages)
 
-                if has_text_user_messages and not bg_task_already_exists:
-                    # Обычная генерация глушится: сработает ли сценарий, решает
-                    # воркер (нужен запрос в модель), и без заглушки при
-                    # срабатывании уйдут два сообщения подряд — обычный ответ
-                    # и фото. За обычный ответ в негативной ветке отвечает сама
-                    # задача background_link_scenario.
-                    job = await redis_pool.enqueue_job(
-                        'background_link_scenario',
-                        thread.id,
-                        _queue_name='arq:ai',
-                        _job_id=f'link_scenario:{thread.id}',
-                    )
+                link_state = get_link_state(thread)
+
+                # Фаза выдержки между взятым порогом и отправкой. Разбирается
+                # здесь, а не только в самой задаче, ради ветки ниже: на
+                # нетекстовое сообщение has_text_user_messages ложно, заглушка
+                # не встала бы, и чат (жёлтый или серый плюс закреплён)
+                # подхватила бы обычная генерация — ответ посреди выдержки
+                # сорвал бы весь её смысл.
+                if link_state and link_state.status == LinkStatusEnum.WAITING:
+                    if link_state.silence_is_over():
+                        # Выдержка вышла — отправку можно не ждать от будильника
+                        # (start_task_for_check_unaswer_coffee_threads ходит раз
+                        # в 10 минут), собеседник написал сам.
+                        job = await redis_pool.enqueue_job(
+                            'background_link_scenario',
+                            thread.id,
+                            _queue_name='arq:ai',
+                            _job_id=f'link_scenario:{thread.id}',
+                        )
+                        print(f' -> link scenario: выдержка в чате {thread.id} истекла, '
+                              f'ставлю отправку - {job.job_id if job else None}')
+                    else:
+                        print(f' -> link scenario: чат {thread.id} в выдержке до '
+                              f'{link_state.silence_until}, ответ не ставим')
+
                     bg_task_already_exists = True
+
+                else:
+                    # Link-сценарий реагирует только на текстовые сообщения собеседника.
+                    has_text_user_messages = any(msg.get('type', '') == MessageTypeEnum.TEXT and msg.get('sender', '') == 'user'
+                                                 for msg in messages)
+
+                    if has_text_user_messages and not bg_task_already_exists:
+                        # Обычная генерация глушится: сработает ли сценарий, решает
+                        # воркер (нужен запрос в модель), и без заглушки при
+                        # срабатывании уйдут два сообщения подряд — обычный ответ
+                        # и фото. За обычный ответ в негативной ветке отвечает сама
+                        # задача background_link_scenario.
+                        job = await redis_pool.enqueue_job(
+                            'background_link_scenario',
+                            thread.id,
+                            _queue_name='arq:ai',
+                            _job_id=f'link_scenario:{thread.id}',
+                        )
+                        bg_task_already_exists = True
 
             if thread.color_level in (ThreadColorEnum.YELLOW, ThreadColorEnum.GREY) and thread.is_pinned:
 

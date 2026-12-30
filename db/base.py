@@ -669,7 +669,8 @@ class Thread(Base):
     #     'status': 'active',          # LinkStatusEnum
     #     'start_message_count': 134,  # текстовых сообщений на момент активации
     #     'messages_until_action': 22, # через сколько сработать, правится из админки
-    #     'trigger': None,             # LinkTriggerEnum — чем завершился
+    #     'silence_started_at': None,  # когда порог взят и началась выдержка
+    #     'silence_until': None,       # когда выдержка кончится и уйдёт сообщение
     #     'sent_links': None,          # list[str] — снимок того, что реально ушло
     #     'sent_message_id': None,
     #     'completed_at': None,

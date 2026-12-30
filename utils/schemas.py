@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 
 from typing import Optional, Literal
 
@@ -12,7 +12,7 @@ from pydantic.alias_generators import to_camel
 
 from utils.enums import (CoffeeStatusEnum, MessageStatusEnum, MessageTypeEnum, ThreadColorEnum,
                          AIModelEnum, LanguageEnum, ScenarioEvaluationType, CoffeeStepLogSchema,
-                         LinkStatusEnum, LinkTriggerEnum, ScenarioKindEnum,
+                         LinkStatusEnum, ScenarioKindEnum,
                          ScenarioPhotoPurposeEnum, PlatformEnum)
 
 from config import LINK_MESSAGES_UNTIL_ACTION_LIMIT, SOCIAL_LINKS_LIMIT
@@ -171,23 +171,39 @@ class CoffeeStateSchema(BaseModel):
 class LinkStateSchema(BaseModel):
     """Состояние link-сценария (Thread.link_state).
 
+    Сценарий трёхфазный: порог сообщений -> выдержка 4-8 часов -> одно
+    сообщение со ссылками. Фазу хранит status: active -> waiting -> completed.
+    Отправка в сценарии ровно одна, и лежит она в конце: взятый порог сам по
+    себе ничего не шлёт, он только запускает выдержку.
+
+    Чем сработала отправка, в состоянии не хранится: путь к ней один —
+    выдержка кончилась. Ни триггеров, ни проверки подходящего момента, ни
+    счётчика откладываний у сценария больше нет.
+
     Абсолютный порог не хранится — он производный, см. target_message_count.
     start_message_count при правке messages_until_action не пересчитывается:
     поле остаётся снимком момента активации.
+
+    Миграции под новые поля не нужно: link_state — это JSONB, а у состояний,
+    записанных до появления выдержки, поля просто отсутствуют и подставляются
+    дефолтом. Такое состояние лежит в терминальном статусе, то есть до фазы
+    выдержки уже не дойдёт.
     """
     status: LinkStatusEnum = Field(default=LinkStatusEnum.ACTIVE)
     start_message_count: int = Field(ge=0)
     messages_until_action: int = Field(ge=1, le=LINK_MESSAGES_UNTIL_ACTION_LIMIT)
-    trigger: LinkTriggerEnum | None = Field(default=None)
     sent_links: list[str] | None = Field(default=None)
     sent_message_id: int | None = Field(default=None)
     completed_at: datetime | None = Field(default=None)
-    # Сколько раз отправку уже отложили из-за неподходящего момента. Нужен и
-    # как потолок (LINK_MAX_POSTPONES), и как признак для оператора: при
-    # достигнутом пороге messages_left равен нулю, и без счётчика «ждём
-    # момента» неотличимо от зависшего сценария.
-    postponed_count: int = Field(default=0, ge=0)
-    last_postponed_at: datetime | None = Field(default=None)
+    # ---- фаза выдержки ----
+    # Когда порог был взят и началась выдержка. Нужно оператору и для разбора
+    # задним числом: по нему видно, сколько выдержка уже длится.
+    silence_started_at: datetime | None = Field(default=None)
+    # Момент окончания выдержки, абсолютный. Бросается случайно из
+    # LINK_SILENCE_MIN/MAX_MINUTES ровно один раз, когда порог взят. Именно дата,
+    # а не длительность: будильник ходит раз в 10 минут, и хранись здесь часы,
+    # кубик бросался бы на каждом проходе и окно не кончилось бы никогда.
+    silence_until: datetime | None = Field(default=None)
     # Домашние фото, отправленные в обычном общении до срабатывания сценария.
     # Та же структура, что у кофе (preparing_data): список уже отправленных
     # фото и время последнего, чтобы соблюсти холд. У старых состояний поля
@@ -198,6 +214,31 @@ class LinkStateSchema(BaseModel):
     def target_message_count(self) -> int:
         """Сколько текстовых сообщений должно быть в чате для срабатывания."""
         return self.start_message_count + self.messages_until_action
+
+    def silence_is_over(self, now: datetime | None = None) -> bool:
+        """Истекла ли выдержка. Отвечает только за статус waiting.
+
+        Пустой silence_until считается истекшим: состояние в waiting без даты
+        окончания — это битые данные, и честнее отправить сообщение, чем
+        оставить чат молчать навсегда.
+        """
+        if self.status != LinkStatusEnum.WAITING:
+            return False
+
+        if not self.silence_until:
+            return True
+
+        now = now or datetime.now(tz=timezone.utc)
+
+        silence_until = self.silence_until
+
+        # Состояние ездит через JSON: туда дата уходит с таймзоной, но
+        # наивная дата из старой записи или из ручной правки сравнение бы
+        # уронила.
+        if silence_until.tzinfo is None:
+            silence_until = silence_until.replace(tzinfo=timezone.utc)
+
+        return now >= silence_until
 
 
 class ActivateScenarioSchema(BaseModel):

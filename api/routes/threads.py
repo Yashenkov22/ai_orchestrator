@@ -2,7 +2,6 @@ import json
 
 from copy import deepcopy
 from datetime import datetime, timezone
-from random import randint
 
 from fastapi import (APIRouter,
                      HTTPException,
@@ -44,7 +43,7 @@ from utils.base import (generate_valid_insta_url,
 from utils.scenarios import base_coffee_state, normalize_social_links
 
 from config import (ADMIN_URL,
-                    LINK_MIN_MESSAGES_UNTIL_ACTION, LINK_MAX_MESSAGES_UNTIL_ACTION)
+                    LINK_DEFAULT_MESSAGES_UNTIL_ACTION)
 from utils.tasks import get_active_scenario, get_coffee_state, get_link_state
 from websocket.redis_listener import publish_event, publish_scenario_state_event
 
@@ -72,10 +71,14 @@ def link_state_for_api(thread: Thread,
     if current_message_count is not None:
         data['current_message_count'] = current_message_count
         # У завершённого или отменённого сценария остатка нет: иначе фронт
-        # нарисует «осталось 5 сообщений» на том, что уже отработало.
+        # нарисует «осталось 5 сообщений» на том, что уже отработало. В фазе
+        # выдержки — тоже нет: порог там уже взят, и ноль в этом поле фронт
+        # показал бы как «вот-вот сработает», тогда как сценарий ждёт не
+        # сообщений, а времени (silence_until).
         data['messages_left'] = (
             None
             if link_state.status in LINK_TERMINAL_STATUSES
+               or link_state.status == LinkStatusEnum.WAITING
             else max(link_state.target_message_count - current_message_count, 0)
         )
 
@@ -951,10 +954,11 @@ async def get_scenario_defaults(thread_id: int,
                                 session: session_dependency):
     """Предложение бэкенда для окна настроек. Ничего не пишет.
 
-    Для link отдаёт messages_until_action: случайное число из заданных границ.
-    Это именно предложение — в state попадает то, что пришлёт POST. Повторное
-    открытие окна предложит другое число, поэтому окно правки идущего сценария
-    должно показывать сохранённое значение, а не вызывать эту ручку.
+    Для link отдаёт messages_until_action: константу из конфига (30). Это
+    именно предложение — в state попадает то, что пришлёт POST, оператор волен
+    поставить своё. Окно правки идущего сценария всё равно должно показывать
+    сохранённое значение, а не вызывать эту ручку: у чата оно могло быть
+    изменено руками.
     """
     thread = await load_thread_for_scenario(thread_id,
                                              admin,
@@ -973,8 +977,7 @@ async def get_scenario_defaults(thread_id: int,
     if kind == ScenarioKindEnum.LINK:
         current_message_count = await count_text_messages_by_thread_id(thread_id,
                                                                         session)
-        messages_until_action = randint(LINK_MIN_MESSAGES_UNTIL_ACTION,
-                                         LINK_MAX_MESSAGES_UNTIL_ACTION)
+        messages_until_action = LINK_DEFAULT_MESSAGES_UNTIL_ACTION
 
         response.update({
             'current_message_count': current_message_count,
@@ -1037,12 +1040,10 @@ async def activate_scenario(data: ActivateScenarioSchema,
                                            origin_admin_id=admin.id)
 
         # Порог сразу после активации недостижим (messages_until_action >= 1),
-        # поэтому задача почти всегда уйдёт в обычную генерацию — как кофе,
-        # который на первом прогоне тоже сразу пишет. Исключение одно:
-        # ask_is_photo_requested видит в переписке просьбу прислать фото или
-        # ссылки, и сценарий срабатывает досрочно, не дожидаясь порога.
-        # _job_id тот же, что у диспатчера: если сообщение придёт в ту же
-        # секунду, arq отбросит дубль и генерация не уйдёт дважды.
+        # поэтому задача уйдёт в обычную генерацию — как кофе, который на
+        # первом прогоне тоже сразу пишет. _job_id тот же, что у диспатчера:
+        # если сообщение придёт в ту же секунду, arq отбросит дубль и генерация
+        # не уйдёт дважды.
         job = await redis_pool.enqueue_job(
             'background_link_scenario',
             thread.id,
@@ -1119,12 +1120,6 @@ async def edit_scenario(data: EditScenarioSchema,
                 # и остаток — иначе оператор правит число вслепую.
                 link_state.messages_until_action = data.messages_until_action
 
-                # Счётчик откладываний относился к прежней цели: оператор
-                # перенацелил сценарий, и вежливость считается заново. Иначе
-                # сценарий с исчерпанным потолком отправит на первом же
-                # сообщении после правки, не спрашивая.
-                link_state.postponed_count = 0
-                link_state.last_postponed_at = None
                 # home_photo_data намеренно не трогаем: холд и список уже
                 # отправленных домашних фото к порогу отношения не имеют.
                 # Сброс здесь дал бы фото сразу после правки, да ещё и
