@@ -13,7 +13,8 @@ from pydantic.alias_generators import to_camel
 from utils.enums import (CoffeeStatusEnum, MessageStatusEnum, MessageTypeEnum, ThreadColorEnum,
                          AIModelEnum, LanguageEnum, ScenarioEvaluationType, CoffeeStepLogSchema,
                          LinkStatusEnum, ScenarioKindEnum,
-                         ScenarioPhotoPurposeEnum, PlatformEnum)
+                         ScenarioPhotoPurposeEnum, PlatformEnum,
+                         ScenarioSwitchStatusEnum)
 
 from config import LINK_MESSAGES_UNTIL_ACTION_LIMIT, SOCIAL_LINKS_LIMIT
 
@@ -257,6 +258,12 @@ class ActivateScenarioSchema(BaseModel):
             raise HTTPException(status_code=400,
                                 detail='messages_until_action is required for link scenario')
         return self
+
+
+class EditAccountScenariosSchema(BaseModel):
+    """Тело POST /threads/scenario/edit_by_account."""
+    account_id: int
+    status: ScenarioSwitchStatusEnum
 
 
 class EditScenarioSchema(BaseModel):

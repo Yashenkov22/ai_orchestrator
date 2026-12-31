@@ -187,6 +187,22 @@ class LinkStatusEnum(str, Enum):
     CANCELLED = 'cancelled'
 
 
+class ScenarioSwitchStatusEnum(str, Enum):
+    """Статусы для переключения сценариев всего ящика разом.
+
+    Значения совпадают с CoffeeStatusEnum и LinkStatusEnum: оператор
+    присылает тот же статус, что видит в карточке чата, и ветвиться по
+    виду сценария фронту не нужно.
+
+    Терминальных статусов здесь нет намеренно. «Завершить» и «отменить»
+    необратимы, а ручка пакетная: одно нажатие закрыло бы сценарии во всех
+    чатах ящика без возможности вернуть. Для одного чата такие переходы
+    остаются в POST /threads/scenario/edit.
+    """
+    ACTIVE = 'active'
+    PAUSE = 'in pause'
+
+
 class ScenarioPhotoPurposeEnum(str, Enum):
     """Назначение фото в coffee_scenario_photos. Таблица общая для сценариев."""
     HOME_PHOTO = 'home_photo'

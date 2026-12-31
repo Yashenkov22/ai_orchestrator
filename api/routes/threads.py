@@ -7,7 +7,7 @@ from fastapi import (APIRouter,
                      HTTPException,
                      status)
 
-from sqlalchemy import select, update, and_, func, null
+from sqlalchemy import select, update, and_, func, null, or_
 from sqlalchemy.orm import joinedload
 
 from background.base import acquire_task_lock
@@ -31,13 +31,15 @@ from utils.schemas import (AttachmentListSchema,
                            EditThreadUnreadMarkSchema, ListThreadElementSchema,
                            ThreadSchema,
                            ActivateScenarioSchema,
+                           EditAccountScenariosSchema,
                            EditScenarioSchema,
                            LinkStateSchema)
 from utils.dependencies import (admin_dependency,
                                 session_dependency,
                                 arq_dependency)
 from utils.enums import (CoffeeStatusEnum, LinkStatusEnum, ScenarioKindEnum,
-                         ScenarioPhotoPurposeEnum, LINK_TERMINAL_STATUSES)
+                         ScenarioPhotoPurposeEnum, ScenarioSwitchStatusEnum,
+                         LINK_TERMINAL_STATUSES)
 from utils.base import (generate_valid_insta_url,
                         generate_valid_media_url, get_raw_messages_log_and_new_last_message_id)
 from utils.scenarios import base_coffee_state, normalize_social_links
@@ -1188,6 +1190,137 @@ async def edit_scenario(data: EditScenarioSchema,
     return scenario_response(data.kind,
                              thread.id,
                              coffee_state_payload)
+
+
+# Статус, из которого переводим, — ровно один на каждый целевой: на
+# паузу уходят действующие чаты, возобновляются приостановленные.
+#
+# Выдержку (link WAITING) и модерацию (coffee MODERATING) не трогаем.
+# Это не «активен», а главное — вернуть их было бы некуда: статус в
+# состоянии один, и возобновление поставило бы ACTIVE, потеряв фазу.
+SCENARIO_SWITCH_SOURCES = {
+    ScenarioSwitchStatusEnum.PAUSE: (CoffeeStatusEnum.ACTIVE,
+                                     LinkStatusEnum.ACTIVE),
+    ScenarioSwitchStatusEnum.ACTIVE: (CoffeeStatusEnum.PAUSE,
+                                      LinkStatusEnum.PAUSE),
+}
+
+
+@thread_router.post("/scenario/edit_by_account")
+async def edit_scenarios_by_account(data: EditAccountScenariosSchema,
+                                    redis_pool: arq_dependency,
+                                    admin: admin_dependency,
+                                    session: session_dependency):
+    """Пауза и возобновление сценариев сразу во всех чатах ящика.
+
+    Нужна там, где по одному не набегаешься: у ящика бывает под сотню
+    чатов, и останавливать их поштучно через /scenario/edit оператор
+    будет минутами.
+
+    Переводим только из парного статуса: на паузу уходят действующие,
+    возобновляются — приостановленные. Чат в выдержке или на модерации
+    остаётся как есть и попадает в ответ отдельным счётчиком, чтобы
+    оператор видел, что он не охвачен, а не думал, что охвачен.
+    """
+    if not admin.can_see_account(data.account_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+
+    account = await execute_and_catch_db_error(
+        session.execute(select(Account).where(Account.id == data.account_id)),
+        session)
+
+    if not account.scalar_one_or_none():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail='Account not found')
+
+    coffee_source, link_source = SCENARIO_SWITCH_SOURCES[data.status]
+
+    result = await execute_and_catch_db_error(
+        session.execute(
+            select(Thread)
+            .where(Thread.account_id == data.account_id,
+                   or_(Thread.coffee_state.is_not(None),
+                       Thread.link_state.is_not(None)))
+            .order_by(Thread.id)),
+        session)
+
+    changed = []
+    untouched = {}
+
+    for thread in result.scalars().all():
+        thread: Thread
+
+        kind = get_active_scenario(thread)
+
+        if not kind:
+            # Терминальный сценарий чат не занимает, а битое состояние
+            # get_active_scenario уже отругал в лог.
+            continue
+
+        if kind == ScenarioKindEnum.LINK:
+            state = get_link_state(thread)
+            source, target = link_source, LinkStatusEnum(data.status.value)
+        else:
+            state = get_coffee_state(thread)
+            source, target = coffee_source, CoffeeStatusEnum(data.status.value)
+
+        if not state:
+            continue
+
+        if state.status != source:
+            key = getattr(state.status, 'value', state.status)
+            untouched[key] = untouched.get(key, 0) + 1
+            continue
+
+        state.status = target
+
+        if kind == ScenarioKindEnum.LINK:
+            thread.link_state = state.model_dump(mode="json")
+        else:
+            thread.coffee_state = state.model_dump(mode="json")
+
+        changed.append((thread, kind, state))
+
+    if changed:
+        await execute_and_catch_db_error(session.commit(),
+                                         session,
+                                         with_rollback=True)
+
+    threads_payload = []
+
+    # События шлём после общего commit: пока он не прошёл, ни одно
+    # изменение не состоялось, и фронт не должен узнать о них раньше базы.
+    for thread, kind, state in changed:
+        if kind == ScenarioKindEnum.LINK:
+            current_message_count = await count_text_messages_by_thread_id(
+                thread.id, session)
+            state_payload = link_state_for_api(thread, current_message_count)
+        else:
+            state_payload = thread.coffee_state
+
+        await publish_scenario_state_event(redis_pool,
+                                           thread_id=thread.id,
+                                           kind=kind,
+                                           state=state_payload,
+                                           account_id=thread.account_id,
+                                           origin_admin_id=admin.id)
+
+        threads_payload.append({'thread_id': thread.id,
+                                'kind': getattr(kind, 'value', kind),
+                                'state': state_payload})
+
+    print(f' -> сценарии ящика {data.account_id}: переведено в '
+          f'"{data.status.value}" — {len(threads_payload)}, '
+          f'не тронуто — {untouched}')
+
+    return {
+        'account_id': data.account_id,
+        'status': data.status.value,
+        'changed': len(threads_payload),
+        'threads': threads_payload,
+        # Чаты, занятые сценарием, но в другом статусе: сколько и в каком.
+        'untouched': untouched,
+    }
 
 
 # --- легаси-URL: оставлены для текущего фронта, логика у них общая ---
