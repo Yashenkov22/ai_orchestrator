@@ -210,12 +210,21 @@ async def start_task_for_check_unaswer_coffee_threads(cxt):
     """
     print('TASK FOR CHECK UNASWER SCENARIO THREADS FROM ARQ ✅')
 
+    # Системные сообщения в счёт не идут. Пропущенный звонок — не слова
+    # собеседника, отвечать на него «как дела» незачем.
+    #
+    # Отсев именно здесь, а не ниже по условию: окажись звонок последним
+    # после неотвеченного письма, проверка по типу молча проглотила бы и
+    # письмо. А так последним считается последнее настоящее сообщение —
+    # письмо собеседника разбудит задачу, как и раньше, а звонок после
+    # нашего ответа не разбудит ничего.
     last_message_subquery = (
         select(
             Message.thread_id,
             func.max(Message.id).label("last_message_id")
         )
-        .where(Message.status == 'approved')
+        .where(Message.status == 'approved',
+               Message.type != MessageTypeEnum.SYSTEM)
         .group_by(Message.thread_id)
         .subquery()
     )

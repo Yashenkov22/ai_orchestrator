@@ -297,6 +297,24 @@ RESTORE_PIN_SELECTOR = ('input[autocomplete="one-time-code"], '
                         '#mw-numeric-code-input-prevent-composer-focus-steal')
 
 
+class ThreadUnavailable(Exception):
+    """Чат не открывается: на этом устройстве его больше нет.
+
+    Шифрование у личных переписок сквозное, и список чатов хранится на
+    устройстве. Удалённый чат пропадает из списка, а его адрес перестаёт
+    открываться: страница висит на «Loading…», потом показывает «No chats
+    selected» и, спустя полминуты, «Selected chat deleted».
+
+    Снаружи это выглядело как молчаливый ноль сообщений, неотличимый от
+    пустого чата, и разбор ходил в такой чат каждый круг. Так было с
+    чатом 3093 ящика 18: в базе четырнадцать сообщений, разобранных 29
+    декабря, а открыть его потом не удавалось ничем — ни перезагрузкой,
+    ни второй формой адреса, ни минутой ожидания. Поиском по имени
+    собеседника переписка при этом открывается: она жива на сервере, её
+    нет именно здесь.
+    """
+
+
 class HistoryNotRestored(Exception):
     """Переписка не расшифрована: мессенджер просит PIN-код.
 
@@ -313,6 +331,172 @@ class HistoryNotRestored(Exception):
 
     Снять это может только человек: PIN-код вводится в самом профиле.
     """
+
+
+_SEARCH_OPTIONS_JS = r"""
+(headings) => {
+  const box = document.querySelector('[role="listbox"]');
+  if (!box) return {found: false, options: []};
+
+  const walk = document.createTreeWalker(box, NodeFilter.SHOW_ELEMENT);
+  const options = [];
+  let strangers = false;
+
+  while (walk.nextNode()) {
+    const el = walk.currentNode;
+    const role = el.getAttribute('role');
+    const text = (el.innerText || '').trim();
+
+    if (role === 'heading' || /^H[1-6]$/.test(el.tagName)) {
+      if (headings.some(h => text.toLowerCase().includes(h))) strangers = true;
+      continue;
+    }
+
+    if (role === 'option' && !strangers) {
+      options.push({index: options.length,
+                    text: text.split('\n')[0].trim(),
+                    full: text.replace(/\n/g, ' | ').slice(0, 120)});
+    }
+  }
+
+  return {found: true, options: options};
+}
+"""
+
+
+def _search_key(text: str) -> str:
+    """Имя в сравнимом виде: без регистра и лишних пробелов."""
+    return ' '.join((text or '').split()).casefold()
+
+
+def _pick_search_option(options: list[dict], name: str) -> dict | None:
+    """Выбирает из выпадашки ту строку, что ведёт в нужную переписку.
+
+    Берём только то, что выше заголовка с посторонними, и только при
+    точном совпадении имени. Послабление «кандидат один — значит он»
+    пробовалось и оказалось опасным: на «To Pakistano Matos Peres»
+    мессенджер единственной строкой выше заголовка показал «Tony Saini
+    Saini» — совершенно другого человека. Открывать чужую переписку
+    из-за нечёткого поиска нельзя, так что при расхождении имени лучше
+    не открыть ничего.
+    """
+    target = _search_key(name)
+
+    if not target:
+        return None
+
+    for option in options:
+        text = option['text']
+
+        if any(text.lower().startswith(prefix)
+               for prefix in SEARCH_MESSAGES_PREFIXES):
+            continue
+
+        if _search_key(text) == target:
+            return option
+
+    return None
+
+
+async def _open_thread_by_search(page, thread_id: str, name: str) -> bool:
+    """Открывает переписку поиском по имени собеседника.
+
+    Зачем это нужно: удалённый с устройства чат по адресу не открывается
+    совсем, а поиском находится и возвращается на устройство — после
+    этого работает и прямая ссылка. Так в мессенджере поступает человек,
+    и это единственный способ, который для таких чатов срабатывает.
+
+    Открыть чужую переписку эта дорога не даст: после перехода сверяем,
+    что в адресе оказался тот самый идентификатор, и только тогда
+    считаем, что открылись.
+    """
+    if not name:
+        print(f'  [fb] чат {thread_id}: имени собеседника нет, '
+              f'искать не по чему')
+        return False
+
+    try:
+        await page.goto(f'{FB_HOST}/messages/', wait_until='domcontentloaded')
+
+        # Ждём не поле поиска, а список чатов: поле появляется раньше, чем
+        # приложение готово искать, и набранное в него пропадает впустую.
+        await page.wait_for_selector(SEARCH_READY_SELECTOR,
+                                     timeout=COMPOSER_WAIT_MS)
+    except Exception as ex:
+        print(f'  [fb] чат {thread_id}: список чатов не открылся: {ex}')
+        return False
+
+    option = None
+
+    for attempt in range(SEARCH_OPEN_ATTEMPTS):
+        try:
+            box = page.locator(SEARCH_INPUT_SELECTOR).first
+            await box.wait_for(state='visible', timeout=COMPOSER_WAIT_MS)
+            await box.click()
+            await page.keyboard.press('ControlOrMeta+a')
+            await page.keyboard.press('Delete')
+            await page.wait_for_timeout(SEARCH_OPEN_STEP_MS)
+            await page.keyboard.type(name, delay=80)
+        except Exception as ex:
+            print(f'  [fb] чат {thread_id}: в поиск набрать не вышло: {ex}')
+            return False
+
+        for _ in range(SEARCH_OPEN_ROUNDS):
+            await page.wait_for_timeout(SEARCH_OPEN_STEP_MS)
+            result = await page.evaluate(_SEARCH_OPTIONS_JS,
+                                         list(SEARCH_STRANGERS_HEADINGS))
+            option = _pick_search_option(result.get('options') or [], name)
+
+            if option:
+                break
+
+        if option:
+            break
+
+        if attempt + 1 < SEARCH_OPEN_ATTEMPTS:
+            print(f'  [fb] чат {thread_id}: выпадашка пуста, набираю имя '
+                  f'заново')
+
+    if not option:
+        print(f'  [fb] чат {thread_id}: в поиске по {name!r} подходящей '
+              f'переписки нет')
+        return False
+
+    print(f"  [fb] чат {thread_id}: открываю из поиска — {option['full']!r}")
+
+    try:
+        await page.locator('[role="option"]').nth(option['index']).click()
+    except Exception as ex:
+        print(f'  [fb] чат {thread_id}: по найденному не кликнулось: {ex}')
+        return False
+
+    for _ in range(SEARCH_OPEN_ROUNDS):
+        await page.wait_for_timeout(SEARCH_OPEN_STEP_MS)
+
+        if thread_id in page.url:
+            print(f'  [fb] чат {thread_id}: открылся из поиска')
+            return True
+
+    print(f'  [fb] чат {thread_id}: из поиска открылось другое ({page.url}) '
+          f'— ничего отсюда не берём')
+    return False
+
+
+async def _thread_gone_marker(page) -> str | None:
+    """Чем страница объясняет пустоту, если объясняет."""
+    try:
+        text = await page.evaluate(
+            '() => ((document.querySelector(\'[role="main"]\')'
+            ' || document.body).innerText || "").toLowerCase()')
+    except Exception as ex:
+        print(f'  [fb] текст страницы прочитать не вышло: {ex}')
+        return None
+
+    for marker in THREAD_GONE_MARKERS:
+        if marker in text:
+            return marker
+
+    return None
 
 
 async def _check_history_restored(page):
@@ -785,6 +969,46 @@ def thread_url(thread_id: str,
     return template.format(thread_id=thread_id)
 
 MESSAGES_WAIT_ROUNDS = 12
+
+# Повторные заходы короче первого: страница уже прогрета, и если чат не
+# показался за эти круги, он не покажется и за двенадцать.
+MESSAGES_RETRY_ROUNDS = 5
+
+# Поиск внутри мессенджера — последний способ открыть чат.
+SEARCH_INPUT_SELECTOR = ('input[aria-label="Search Messenger"], '
+                         'input[aria-label="Поиск в Messenger"]')
+
+# Заголовок, отделяющий существующие переписки от общего поиска по людям.
+# Всё, что ниже него, — посторонние с таким же именем: на «Ze Fidalgo»
+# мессенджер выдал шестерых, и ни один из них не собеседник.
+SEARCH_STRANGERS_HEADINGS = ('more people', 'другие люди', 'ещё люди')
+
+# Вариант «искать сообщения с таким текстом» — не переписка, это другое.
+SEARCH_MESSAGES_PREFIXES = ('search messages for', 'поиск сообщений')
+
+SEARCH_OPEN_ROUNDS = 8
+SEARCH_OPEN_STEP_MS = 1500
+
+# Набрать имя может потребоваться дважды: на только что открытой странице
+# мессенджер иногда не отвечает на первый ввод вовсе — выпадашка остаётся
+# пустой, и никакое ожидание её не наполняет. Повторный набор выручает.
+SEARCH_OPEN_ATTEMPTS = 2
+
+# Строка в списке чатов — признак, что приложение поднялось и поиску есть
+# по чему искать. Без этого ожидания первый заход часто уходил впустую.
+SEARCH_READY_SELECTOR = 'a[href*="/t/"]'
+
+# Чем мессенджер сообщает, что открывать нечего. Язык профиля английский;
+# русские варианты оставлены на случай возврата локали.
+THREAD_GONE_MARKERS = (
+    'selected chat deleted',
+    'выбранный чат удалён',
+    'выбранный чат удален',
+    "this chat isn't available",
+    'this chat is not available',
+    'no chats selected',
+    'чат не выбран',
+)
 MESSAGES_WAIT_STEP_MS = 1500
 
 # Подгрузка истории прокруткой вверх.
@@ -814,6 +1038,33 @@ _TS_MIN_MS = 1_420_070_400_000
 # интерфейсе и в промпте будет рваной.
 NON_TEXT_PLACEHOLDER = '* вложение неизвестного вида'
 
+# Звонки. Мессенджер рисует их строкой без текста и без вложений, так что
+# без разбора подписи они ложились в базу «вложением неизвестного вида».
+#
+# Приметы языкозависимы, иначе никак: ни data-атрибута, ни роли, по
+# которым звонок отличался бы от прочего, в разметке нет — только подпись
+# рядом с кнопкой «Call back». Живьём сняты английские «Missed audio call»
+# и «Missed video call»; русские написаны по тому, как мессенджер называет
+# их в интерфейсе, и живьём не проверялись.
+#
+# Порядок важен: «пропущенный звонок» — хвост списка, иначе он перехватил
+# бы аудио и видео.
+CALL_MARKERS = (
+    ('missed audio call', '* пропущенный аудиозвонок'),
+    ('пропущенный аудиозвонок', '* пропущенный аудиозвонок'),
+    ('missed video call', '* пропущенный видеозвонок'),
+    ('пропущенный видеозвонок', '* пропущенный видеозвонок'),
+    ('missed call', '* пропущенный звонок'),
+    ('пропущенный звонок', '* пропущенный звонок'),
+)
+
+# Звонок, чью подпись мы не знаем: отвеченный, исходящий, завершённый.
+# Их формулировок живьём не видели, но строка всё равно про звонок, и
+# пустой заглушки она не заслуживает.
+CALL_WORDS = ('call', 'звон')
+CALL_PLACEHOLDER = '* звонок в чате'
+
+
 # Сколько вложений забираем из одного сообщения.
 MAX_MEDIA_PER_MESSAGE = 10
 
@@ -829,6 +1080,10 @@ MAX_MEDIA_PER_MESSAGE = 10
 # сообщению разбор больше не возвращается.
 MUTE_ROW_RETRIES = 2
 MUTE_ROW_WAIT_MS = 1500
+
+# Сколько молчунов за круг подводим к экрану. Ограничение нужно: каждый
+# подвод — прокрутка и ожидание, а переписка бывает длинной.
+MUTE_ROW_MAX_SCROLLS = 12
 
 # Сколько раз переспрашиваем разметку о данных конкретного вложения.
 MEDIA_GRAB_ATTEMPTS = 2
@@ -920,6 +1175,17 @@ _THREAD_MESSAGES_JS = r"""
         return a ? a.getAttribute('href') : null;
       })(),
       media_count: media.length,
+
+      // Текст всей строки — и только у той, где ни тела, ни вложений.
+      // Звонок своего текста не имеет: подпись «Missed audio call» лежит
+      // отдельным span-ом рядом с кнопкой «Call back», в тело сообщения
+      // она не попадает. По этому тексту звонок и опознаётся.
+      //
+      // Для остальных строк не забираем: лишние килобайты на каждом
+      // опросе, а пользы ноль.
+      inner: (body && (body.innerText || '').trim()) || media.length
+        ? null
+        : (holder.innerText || '').trim().slice(0, 200),
     });
   }
   return out;
@@ -973,7 +1239,18 @@ _SCROLL_UP_JS = r"""
 
 
 def message_timestamp_ms(message_id: str | None) -> int | None:
-    """Время сообщения из его идентификатора, в миллисекундах."""
+    """Время сообщения из его идентификатора, в миллисекундах.
+
+    Схема одна, а единица времени в ней — две. У обычного сообщения из-под
+    сдвига выходят миллисекунды, у звонка — секунды: его идентификатор
+    короче на три разряда. Проверено на чате 1930, где звонок в 12:17 по
+    Бангкоку дал ровно 05:17 UTC. Пока разбор умел только миллисекунды,
+    обе строки звонков отбрасывались вовсе — «не разобрали время».
+
+    Какая единица перед нами, решает не длина, а попадание в разумный
+    промежуток времени: он у секунд и миллисекунд разный на три порядка,
+    спутать их невозможно.
+    """
     if not message_id or SNOWFLAKE_SEPARATOR not in message_id:
         return None
 
@@ -982,17 +1259,18 @@ def message_timestamp_ms(message_id: str | None) -> int | None:
     if not snowflake.isdigit():
         return None
 
-    timestamp = int(snowflake) >> SNOWFLAKE_SHIFT
+    shifted = int(snowflake) >> SNOWFLAKE_SHIFT
 
     # Если фейсбук когда-нибудь сменит формат идентификатора, разбор даст
     # мусор. Молча записать мусор в created_at хуже, чем не записать
     # ничего: порядок переписки перемешается, и заметят это нескоро.
     upper = int(datetime.now(timezone.utc).timestamp() * 1000) + 86_400_000
 
-    if not _TS_MIN_MS < timestamp < upper:
-        return None
+    for timestamp in (shifted, shifted * 1000):
+        if _TS_MIN_MS < timestamp < upper:
+            return timestamp
 
-    return timestamp
+    return None
 
 
 def interlocutor_fbid(message_id: str | None) -> str | None:
@@ -1097,6 +1375,11 @@ def normalize_message_row(row: dict,
     elif media_count:
         message_type = MessageTypeEnum.PHOTO
         body = None
+    elif call_note := _call_note(row):
+        # Тем же SYSTEM, которым проект метит звонки в инстаграме, см.
+        # разбор типа в background/tasks.py.
+        message_type = MessageTypeEnum.SYSTEM
+        body = call_note
     else:
         message_type = MessageTypeEnum.UNDEFINED
         body = NON_TEXT_PLACEHOLDER
@@ -1159,20 +1442,68 @@ async def _fetch_media_sources(page,
         return []
 
 
+def _call_note(row: dict) -> str | None:
+    """Подпись звонка по тексту строки, иначе None.
+
+    Имя собеседника из текста выбрасываем: иначе человек по имени Callum
+    превращал бы любое своё пустое сообщение в звонок.
+    """
+    inner = (row.get('inner') or '').casefold()
+    author = (row.get('author_name') or '').casefold().strip()
+
+    if author:
+        inner = inner.replace(author, ' ')
+
+    if not inner:
+        return None
+
+    for marker, note in CALL_MARKERS:
+        if marker in inner:
+            return note
+
+    if any(word in inner for word in CALL_WORDS):
+        return CALL_PLACEHOLDER
+
+    return None
+
+
 def _row_is_mute(row: dict) -> bool:
-    """Сообщение, в котором не видно ничего: ни текста, ни ссылки, ни медиа."""
+    """Сообщение, в котором не видно ничего: ни текста, ни ссылки, ни медиа.
+
+    Звонок молчуном не считается: текста у него и правда нет, но мы его
+    понимаем — подводить такую строку к экрану и ждать нечего.
+    """
     return (not (row.get('text') or '').strip()
             and not row.get('link')
-            and not row.get('media_count'))
+            and not row.get('media_count')
+            and not _call_note(row))
+
+
+async def _bring_row_into_view(page, message_id: str) -> bool:
+    """Подводит строку сообщения к видимой области."""
+    try:
+        await page.locator(f'[data-message-id="{message_id}"]').first\
+            .scroll_into_view_if_needed(timeout=MUTE_ROW_WAIT_MS)
+        return True
+    except Exception:
+        return False
 
 
 async def _wait_for_mute_rows(page,
                               rows: list[dict]) -> list[dict]:
-    """Перечитывает страницу, пока на ней есть сообщения ни с чем.
+    """Добивается отрисовки сообщений, в которых пока не видно ничего.
 
-    Терпение нужно только таким сообщениям и только пока они есть: чат, где
-    всё разобралось с первого раза, ничего не ждёт. Расход ограничен сверху
-    и платится один раз за проход.
+    Одного ожидания мало, и это проверено на живом чате. Картинку
+    мессенджер рисует только той строке, что попала в видимую область:
+    у строки выше экрана `img` с data-URI нет вовсе, сколько её ни жди, а
+    стоит подвести строку к экрану и выждать пару секунд — картинка
+    появляется. Так в чате 1930 шесть наших же фотографий легли в базу
+    «вложением неизвестного вида»: прокрутка читала строки, не показывая
+    их.
+
+    Поэтому молчунов не только ждут, но и подводят к экрану. Расход
+    ограничен сверху и платится только там, где молчуны есть: чат, где всё
+    разобралось с первого раза, не тратит ничего.
 
     Пустым сообщение может остаться и честно — наклейкой, которую мы не
     умеем читать, или звонком без подписи. Поэтому круги считаны: дождаться
@@ -1185,7 +1516,13 @@ async def _wait_for_mute_rows(page,
             return rows
 
         print(f'  [fb] сообщений без текста и вложений — {len(mute)}, '
-              f'перечитываю страницу ({attempt + 1}/{MUTE_ROW_RETRIES})')
+              f'подвожу к экрану ({attempt + 1}/{MUTE_ROW_RETRIES})')
+
+        for row in mute[:MUTE_ROW_MAX_SCROLLS]:
+            message_id = row.get('message_id')
+
+            if message_id:
+                await _bring_row_into_view(page, message_id)
 
         await page.wait_for_timeout(MUTE_ROW_WAIT_MS)
         rows = await page.evaluate(_THREAD_MESSAGES_JS)
@@ -1313,20 +1650,17 @@ async def _apply_media(page,
         message['type'] = media_files[0][0]
 
 
-async def collect_thread_messages(page,
-                                  thread_id: str,
-                                  with_scroll: bool = False,
-                                  is_e2ee: bool = True) -> list[dict]:
-    """Открывает чат и снимает с него строки сообщений."""
-    await page.goto(thread_url(thread_id, is_e2ee),
-                    wait_until='domcontentloaded')
-
+async def _wait_for_messages(page,
+                             thread_id: str,
+                             rounds: int,
+                             marker: str = '') -> list[dict]:
+    """Ждёт, пока в разметке появятся строки сообщений."""
     rows = []
 
-    for attempt in range(MESSAGES_WAIT_ROUNDS):
+    for attempt in range(rounds):
         await page.wait_for_timeout(MESSAGES_WAIT_STEP_MS)
         rows = await page.evaluate(_THREAD_MESSAGES_JS)
-        print(f'  [fb] чат {thread_id}, попытка {attempt + 1}: '
+        print(f'  [fb] чат {thread_id}{marker}, попытка {attempt + 1}: '
               f'сообщений — {len(rows)}')
 
         if rows:
@@ -1335,7 +1669,74 @@ async def collect_thread_messages(page,
             rows = await page.evaluate(_THREAD_MESSAGES_JS)
             break
 
+    return rows
+
+
+async def collect_thread_messages(page,
+                                  thread_id: str,
+                                  with_scroll: bool = False,
+                                  is_e2ee: bool = True,
+                                  name: str | None = None) -> list[dict]:
+    """Открывает чат и снимает с него строки сообщений.
+
+    Открытие — в три захода, и это не перестраховка. Мессенджер — одностра-
+    ничное приложение, и переход по ссылке изнутри него и загрузка той же
+    ссылки с нуля идут разными путями. Встретился чат (3093, ящик 18),
+    который при холодной загрузке `/messages/e2ee/t/<id>` не открывается
+    вовсе, а тем же самым адресом из поиска внутри мессенджера открывается
+    сразу. Поэтому: загрузили, не вышло — перезагрузили, не вышло —
+    пробуем вторую форму адреса. Вторая форма часто и срабатывает: переход
+    с неё на правильную мессенджер делает сам, уже изнутри приложения, то
+    есть тем самым путём, который работает.
+    """
+    await page.goto(thread_url(thread_id, is_e2ee),
+                    wait_until='domcontentloaded')
+
+    rows = await _wait_for_messages(page, thread_id, MESSAGES_WAIT_ROUNDS)
+
+    # Примету смотрим сразу после каждого захода, а не в самом конце:
+    # следующий переход страницу перерисует, и сказанное ею пропадёт.
+    gone = await _thread_gone_marker(page) if not rows else None
+
+    if not rows:
+        # Перезагрузка: к этому моменту клиент успел синхронизироваться, и
+        # вторая попытка видит то, чего не видела первая.
+        print(f'  [fb] чат {thread_id}: пусто, перезагружаю страницу')
+        await page.reload(wait_until='domcontentloaded')
+        rows = await _wait_for_messages(page, thread_id,
+                                        MESSAGES_RETRY_ROUNDS,
+                                        ' (после перезагрузки)')
+        gone = gone or (await _thread_gone_marker(page) if not rows else None)
+
+    if not rows:
+        other = thread_url(thread_id, not is_e2ee)
+        print(f'  [fb] чат {thread_id}: пусто, пробую вторую форму адреса '
+              f'{other}')
+        await page.goto(other, wait_until='domcontentloaded')
+        rows = await _wait_for_messages(page, thread_id,
+                                        MESSAGES_RETRY_ROUNDS,
+                                        ' (вторая форма)')
+        gone = gone or (await _thread_gone_marker(page) if not rows else None)
+
+    if not rows and name:
+        # Последняя дорога: поиск по имени собеседника. Для чата,
+        # удалённого с устройства, она единственная рабочая — и она же
+        # возвращает переписку на устройство, так что следующий разбор
+        # пойдёт уже по прямой ссылке.
+        if await _open_thread_by_search(page, thread_id, name):
+            rows = await _wait_for_messages(page, thread_id,
+                                            MESSAGES_RETRY_ROUNDS,
+                                            ' (из поиска)')
+            gone = None if rows else gone
+
     await _check_history_restored(page)
+
+    # Пустой чат и удалённый выглядят одинаково — нолём строк. Разница в
+    # том, что в удалённый ходить больше незачем, и сказать об этом надо
+    # словами, а не молчаливым нулём.
+    if not rows and gone:
+        raise ThreadUnavailable(
+            f'чат не открывается, страница сообщает: {gone!r}')
 
     rows = await _wait_for_mute_rows(page, rows)
 
@@ -1376,7 +1777,17 @@ async def _scroll_for_history(page,
                   f"переписки при окне {probe.get('view')}")
 
         await page.wait_for_timeout(SCROLL_WAIT_MS)
-        batch = await page.evaluate(_THREAD_MESSAGES_JS)
+
+        # Терпение нужно и здесь, а не только на первом экране. Картинка в
+        # зашифрованной переписке приезжает в разметку как data-URI, и
+        # появляется он не вместе со строкой, а после расшифровки. Круг
+        # прокрутки читал строку раньше этого момента, видел ноль вложений
+        # и запоминал её молчуном навсегда: дальше строка уже лежала в
+        # collected, и переспросить её было некому. Так в чате 1930 шесть
+        # наших же фотографий легли в базу «вложением неизвестного вида».
+        batch = await _wait_for_mute_rows(page,
+                                          await page.evaluate(
+                                              _THREAD_MESSAGES_JS))
 
         was = len(collected)
         arrived = []
@@ -1384,7 +1795,20 @@ async def _scroll_for_history(page,
         for row in batch:
             message_id = row.get('message_id')
 
-            if not message_id or message_id in collected:
+            if not message_id:
+                continue
+
+            known = collected.get(message_id)
+
+            if known is not None:
+                # Строку, которая была молчуном, а теперь заговорила,
+                # переписываем: это та же строка, просто дорисовалась.
+                if _row_is_mute(known) and not _row_is_mute(row):
+                    print(f'  [fb] сообщение {message_id} дорисовалось, '
+                          f'перечитываю')
+                    collected[message_id] = row
+                    arrived.append(row)
+
                 continue
 
             collected[message_id] = row
@@ -1394,7 +1818,7 @@ async def _scroll_for_history(page,
         # сообщения из разметки, и забирать будет уже неоткуда.
         await _grab_media_sources(page, arrived)
 
-        if len(collected) > was:
+        if len(collected) > was or arrived:
             print(f'  [fb] прокрутка {round_no + 1}: сообщений стало '
                   f'{len(collected)}')
             continue
@@ -1650,13 +2074,30 @@ async def parse_facebook_thread(account: Account,
                     page,
                     thread.thread_id,
                     with_scroll=thread.timestamp_last_seen_message is None,
-                    is_e2ee=thread.is_e2ee)
+                    is_e2ee=thread.is_e2ee,
+                    name=(thread.insta_user.username
+                          if thread.insta_user else None))
             except HistoryNotRestored as ex:
                 print(f'[fb] чат {thread.thread_id}: {ex}. Разбор пропущен — '
                       f'нужно ввести PIN-код в самом профиле')
                 return {'error': 'history not restored'}
+            except ThreadUnavailable as ex:
+                print(f'[fb] чат {thread.thread_id}: {ex}. На этом устройстве '
+                      f'переписки больше нет — разбирать нечего')
+                return {'error': 'thread unavailable'}
 
             print(f'[fb] чат {thread.thread_id}: строк на странице — {len(rows)}')
+
+            # Открывали, возможно, не тем адресом, которым собирались:
+            # запоминаем тот, на котором чат в итоге показался, чтобы
+            # следующий разбор и отправка шли по нему сразу. Коммит здесь
+            # свой: ниже по течению он случается только когда есть что
+            # дописать, а вид ссылки важен и для чата без новых сообщений.
+            if rows and _sync_thread_url_kind(
+                    thread, {'is_e2ee': '/e2ee/' in page.url}):
+                await execute_and_catch_db_error(session.commit(),
+                                                 session,
+                                                 with_rollback=True)
 
             stats = await process_fb_thread_messages(thread,
                                                      rows,
@@ -1788,6 +2229,17 @@ _DROP_LINK_PREVIEW_JS = r"""
   return {found: true, label: label};
 }
 """
+
+
+async def _wait_composer(page) -> bool:
+    """Ждёт поле ввода. False — чат так и не открылся."""
+    try:
+        await page.wait_for_selector(COMPOSER_SELECTOR,
+                                     timeout=COMPOSER_WAIT_MS)
+        return True
+    except Exception as ex:
+        print(f'[fb] композер не появился за {COMPOSER_WAIT_MS} мс: {ex}')
+        return False
 
 
 async def _composer(page):
@@ -2187,12 +2639,37 @@ async def send_facebook_message(message: Message,
             await page.goto(thread_url(thread.thread_id, thread.is_e2ee),
                             wait_until='domcontentloaded')
 
-            try:
-                await page.wait_for_selector(COMPOSER_SELECTOR,
-                                             timeout=COMPOSER_WAIT_MS)
-            except Exception as ex:
-                print(f'[fb] композер не появился за {COMPOSER_WAIT_MS} мс: {ex}')
-                return False
+            if not await _wait_composer(page):
+                # Как и при разборе: холодная загрузка открывает чат не
+                # всегда, а вторая форма адреса уводит на правильную уже
+                # изнутри приложения — тем путём, который работает.
+                other = thread_url(thread.thread_id, not thread.is_e2ee)
+                print(f'[fb] чат {thread.thread_id}: композера нет, '
+                      f'пробую вторую форму адреса {other}')
+                await page.goto(other, wait_until='domcontentloaded')
+
+                if not await _wait_composer(page):
+                    # Та же последняя дорога, что и при разборе.
+                    name = (thread.insta_user.username
+                            if thread.insta_user else None)
+
+                    if not await _open_thread_by_search(page,
+                                                        thread.thread_id,
+                                                        name):
+                        print(f'[fb] сообщение {message.id}: чат не открылся '
+                              f'ни ссылкой, ни поиском, отправку отменяю')
+                        return False
+
+                    if not await _wait_composer(page):
+                        print(f'[fb] сообщение {message.id}: чат из поиска '
+                              f'открылся, а поля ввода нет, отправку отменяю')
+                        return False
+
+                if _sync_thread_url_kind(thread,
+                                         {'is_e2ee': '/e2ee/' in page.url}):
+                    await execute_and_catch_db_error(session.commit(),
+                                                     session,
+                                                     with_rollback=True)
 
             known = await get_thread_message_ids(thread.id,
                                                  session)

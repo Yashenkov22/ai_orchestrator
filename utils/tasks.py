@@ -2457,6 +2457,23 @@ async def playwright_send_message(message: Message,
                                 account_id=message.thread.account_id)
 
 
+# Сообщения, на которые отвечать нечего: ими мессенджер отмечает
+# события, а не слова собеседника. Пока это пропущенные звонки —
+# фейсбучный разбор кладёт их типом SYSTEM, см. utils/facebook.py.
+#
+# Сценарии «кофе» и «ссылки» сюда не смотрят: они и так ждут строго
+# текстового сообщения собеседника (has_text_user_messages). А вот общая
+# генерация по жёлтому и серому закреплённому чату не смотрела на тип
+# вовсе — и звонок будил её наравне с письмом.
+SILENT_MESSAGE_TYPES = (MessageTypeEnum.SYSTEM,)
+
+
+def has_answerable_messages(messages: list[dict]) -> bool:
+    """Есть ли среди новых сообщений то, на что имеет смысл отвечать."""
+    return any(message.get('type') not in SILENT_MESSAGE_TYPES
+               for message in messages)
+
+
 async def try_add_messages(message_data: dict,
                            thread: Thread,
                            session: AsyncSession,
@@ -2588,11 +2605,16 @@ async def try_add_messages(message_data: dict,
             if thread.color_level in (ThreadColorEnum.YELLOW, ThreadColorEnum.GREY) and thread.is_pinned:
 
                 if not bg_task_already_exists:
-                    job = await redis_pool.enqueue_job(
-                        'background_ai_generation',
-                        thread.id,
-                        _queue_name='arq:ai',
-                    )
+                    if has_answerable_messages(messages):
+                        job = await redis_pool.enqueue_job(
+                            'background_ai_generation',
+                            thread.id,
+                            _queue_name='arq:ai',
+                        )
+                    else:
+                        print(f' -> в чате {thread.id} приехали только '
+                              f'события без слов (звонок), генерацию '
+                              f'не бужу')
 
             thread.is_unread = sender == 'user'
             thread.timestamp_last_seen_message = ts
